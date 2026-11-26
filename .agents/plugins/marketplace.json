@@ -1,0 +1,11 @@
+{
+  "name": "quota-awareness-local",
+  "plugins": [
+    {
+      "name": "quota-awareness",
+      "source": { "source": "local", "path": "./plugins/quota-awareness" },
+      "policy": { "installation": "AVAILABLE", "authentication": "ON_INSTALL" },
+      "category": "Developer Tools"
+    }
+  ]
+}

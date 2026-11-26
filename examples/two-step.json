@@ -1,0 +1,27 @@
+{
+  "goal": "制作并验证一个两步的命令行样例",
+  "timezone": "Asia/Shanghai",
+  "hours": [{ "days": [1, 2, 3, 4, 5, 6, 7], "start": "09:00", "end": "23:00" }],
+  "windowsMinutes": [300, 10080],
+  "steps": [
+    {
+      "id": "message",
+      "objective": "新建 quota-example/message.txt，内容精确为 hello，加一个换行。",
+      "cost": "low",
+      "priority": 10,
+      "safeBoundary": "完整写入 message.txt 后停止",
+      "artifacts": ["quota-example/message.txt"],
+      "verify": [["node", "-e", "if(require('node:fs').readFileSync('quota-example/message.txt','utf8')!=='hello\\n')process.exit(1)"]]
+    },
+    {
+      "id": "script",
+      "objective": "新建 quota-example/show.mjs，读取同目录的 message.txt 并原样输出。",
+      "cost": "low",
+      "priority": 10,
+      "dependsOn": ["message"],
+      "safeBoundary": "脚本能独立运行后结束",
+      "artifacts": ["quota-example/show.mjs"],
+      "verify": [["node", "-e", "if(require('node:child_process').execFileSync(process.execPath,['quota-example/show.mjs'],{encoding:'utf8'})!=='hello\\n')process.exit(1)"]]
+    }
+  ]
+}

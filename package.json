@@ -1,6 +1,6 @@
 {
   "name": "codex-quota-awareness",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "type": "module",
   "engines": {
@@ -10,10 +10,21 @@
     "protocol": "node scripts/generate-protocol.mjs",
     "typecheck": "tsc --noEmit",
     "test": "node --test test/*.test.ts",
-    "quota": "node src/cli.ts"
+    "quota": "node src/cli.ts",
+    "build": "tsc -p tsconfig.build.json"
   },
   "devDependencies": {
     "@types/node": "24.10.1",
     "typescript": "5.9.3"
-  }
+  },
+  "bin": {
+    "quota-awareness": "dist/src/cli.js"
+  },
+  "files": [
+    "dist/src",
+    "plugins",
+    "examples",
+    ".agents/plugins/marketplace.json",
+    "docs"
+  ]
 }

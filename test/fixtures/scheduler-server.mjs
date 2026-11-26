@@ -1,0 +1,109 @@
+import { existsSync, readFileSync, writeFileSync, appendFileSync } from "node:fs";
+import { join } from "node:path";
+import { createInterface } from "node:readline";
+
+const directory = process.argv[2];
+const scenarioPath = join(directory, "settings.json");
+const historyPath = join(directory, "history.json");
+const events = join(directory, "calls.jsonl");
+const thread = { id: "fixture-thread", status: { type: "idle" } };
+const defaultModel = "fixture-model";
+const send = message => process.stdout.write(JSON.stringify(message) + "\n");
+const settings = () => JSON.parse(readFileSync(scenarioPath, "utf8"));
+const history = () => existsSync(historyPath) ? JSON.parse(readFileSync(historyPath, "utf8")) : [];
+let active;
+let stickyLow = false;
+
+const windows = (short, weekly) => ({
+  limitId: "codex",
+  primary: { usedPercent: 100 - short, windowDurationMins: 300, resetsAt: Math.floor(Date.now() / 1000) + 10_000 },
+  secondary: { usedPercent: 100 - weekly, windowDurationMins: 10080, resetsAt: Math.floor(Date.now() / 1000) + 400_000 },
+});
+
+function complete(status) {
+  const turn = { ...active, status, error: null };
+  writeFileSync(historyPath, JSON.stringify([...history(), turn]));
+  active = undefined;
+  send({ method: "turn/completed", params: { threadId: thread.id, turn } });
+}
+
+for await (const line of createInterface({ input: process.stdin })) {
+  const { id, method, params } = JSON.parse(line);
+  const config = settings();
+  appendFileSync(events, JSON.stringify({ method, thread: params?.threadId, text: params?.input?.[0]?.text }) + "\n");
+  const reply = result => send({ id, result });
+  switch (method) {
+    case "initialize":
+      reply({ platformOs: process.platform });
+      break;
+    case "initialized":
+      break;
+    case "account/read":
+      reply({ account: { type: "chatgpt", planType: "plus" }, userId: config.user ?? "original-user" });
+      break;
+    case "account/rateLimits/read": {
+      if (config.mode === "network") {
+        send({ id, error: { code: -32000, message: "upstream HTTP 503" } });
+        break;
+      }
+      const rateLimits = windows(stickyLow && config.mode === "drop" ? 7 : config.short, config.weekly);
+      reply({ rateLimits, rateLimitsByLimitId: { codex: rateLimits }, ordinaryUsageAllowed: true, accountId: "fixture-usage" });
+      break;
+    }
+    case "thread/start":
+      if (params.sandbox !== "workspace-write" || params.ephemeral !== false) throw new Error("unexpected thread options");
+      reply({ thread, model: defaultModel });
+      break;
+    case "thread/resume":
+      if (params.threadId !== thread.id) throw new Error("thread changed");
+      reply({ thread, model: defaultModel });
+      break;
+    case "thread/read":
+      reply({ thread });
+      break;
+    case "thread/turns/list":
+      reply({ data: history().slice(-1) });
+      break;
+    case "turn/start": {
+      if (params.threadId !== thread.id || !params.sandboxPolicy || params.sandboxPolicy.networkAccess !== false) throw new Error("unexpected turn options");
+      if (config.mode === "rejected") {
+        send({ id, error: { code: -32000, message: "usageLimitExceeded" } });
+        break;
+      }
+      const turnId = "turn-" + (history().length + 1);
+      active = { id: turnId, items: [{ type: "userMessage", clientId: params.clientUserMessageId, content: params.input }] };
+      const text = params.input[0].text;
+      if (config.mode === "ambiguous") process.exit(0);
+      if (text.includes("步骤 one。")) writeFileSync("one.txt", "one\n");
+      else if (text.includes("步骤 two。")) writeFileSync("two.txt", config.mode === "drop" ? "partial\n" : "two\n");
+      else throw new Error("unexpected task");
+      if (config.mode === "disconnect") {
+        const turn = { ...active, status: "completed", error: null };
+        writeFileSync(historyPath, JSON.stringify([...history(), turn]));
+        process.exit(0);
+      }
+      reply({ turn: { id: turnId, status: "inProgress" } });
+      if (config.mode === "drop" || config.mode === "hold") {
+        if (config.mode === "drop") {
+          stickyLow = true;
+          for (let n = 0; n < 2; n++) {
+            send({ method: "account/rateLimits/updated", params: { rateLimits: { limitId: "codex", primary: { usedPercent: 93 } } } });
+          }
+        }
+      } else complete("completed");
+      break;
+    }
+    case "turn/steer":
+      if (params.expectedTurnId !== active?.id) throw new Error("wrong turn steer");
+      reply({ turnId: active.id });
+      if (config.mode === "hold") complete("interrupted");
+      break;
+    case "turn/interrupt":
+      if (params.turnId !== active?.id) throw new Error("wrong turn interrupt");
+      reply({});
+      complete("interrupted");
+      break;
+    default:
+      send({ id, error: { code: -32601, message: "unknown fixture method" } });
+  }
+}

@@ -1,0 +1,474 @@
+import { createHash, randomUUID } from "node:crypto";
+import { existsSync, mkdirSync } from "node:fs";
+import { dirname } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
+import type { Turn } from "../.generated/v2/Turn.ts";
+import type { RateLimitSnapshot } from "../.generated/v2/RateLimitSnapshot.ts";
+import { AppServer, AppServerError } from "./app-server.ts";
+import type { AppServerOptions } from "./app-server.ts";
+import { budgetFor, chooseStep, recheckMs, reservePercent } from "./budget.ts";
+import type { Budget, Snapshot } from "./budget.ts";
+import { summarizeBucket, summarizeRateLimits } from "./quota.ts";
+import { artifactDigest, initWorktree, repository, snapshot, verify } from "./repository.ts";
+import type { Verification } from "./repository.ts";
+import type { Checkpoint, Closure, Phase, State, Task } from "./state.ts";
+import { canRunAt, nextAllowedAt } from "./task-plan.ts";
+import type { Step } from "./task-plan.ts";
+
+export type WorkerOptions = {
+  command?: AppServerOptions["command"];
+  now?: () => number;
+  signal?: AbortSignal;
+  pollMs?: number;
+  graceMs?: number;
+};
+const stopped = new Set<Phase>(["complete", "cancelled", "paused", "needs_review"]);
+const localPolicy = {
+  sandbox: "workspace-write",
+  approvalPolicy: "never",
+  config: { "sandbox_workspace_write.network_access": false, "features.apps": false, "web_search": "disabled" },
+} as const;
+const textInput = (text: string) => [{ type: "text" as const, text, text_elements: [] }];
+const message = (e: unknown) => e instanceof Error ? e.message : "运行失败";
+const attemptMarker = (id: string) => `[quota-attempt:${id}]`;
+const hash = (value?: string | null) => value ? createHash("sha256").update(value).digest("hex") : null;
+
+async function readQuota(server: AppServer, task: Task, now: () => number) {
+  const { account, userId } = await server.request("account/read", { refreshToken: false });
+  if (account?.type !== "chatgpt") throw new AccountError("需要原任务使用的 ChatGPT 登录。");
+  const response = await server.request("account/rateLimits/read", { excludeResetCreditDetails: true });
+  const identity = { user: hash(userId), usage: hash(response.accountId) };
+  if (!identity.user && !identity.usage) throw new AccountError("服务端没有提供可核对的账户标识。");
+  for (const key of ["user", "usage"] as const) {
+    if (task.identity?.[key] && task.identity[key] !== identity[key]) {
+      throw new AccountError("登录账户已变更或账户标识缺失。");
+    }
+  }
+  return { identity, snapshot: { ...summarizeRateLimits(response), observedAt: new Date(now()).toISOString() } };
+}
+
+class AccountError extends Error {}
+
+function mergeUpdate(raw: RateLimitSnapshot, full: Snapshot): Snapshot | undefined {
+  const update = summarizeBucket(raw.limitId, raw);
+  const current = full.buckets.find(bucket => bucket.limitId === (update.limitId ?? "codex"));
+  if (!current) return undefined;
+  // Sparse events may tighten a full snapshot. Only a full read can permit a new dispatch.
+  const tighter = (previous: typeof current.primary, incoming: typeof update.primary) => {
+    if (!incoming || incoming.remainingPercent === null || incoming.remainingPercent >= (previous?.remainingPercent ?? 101)) {
+      return previous;
+    }
+    return { ...incoming, resetsAt: incoming.resetsAt ?? previous?.resetsAt ?? null,
+      windowDurationMins: incoming.windowDurationMins ?? previous?.windowDurationMins ?? null };
+  };
+  return { ...full, buckets: full.buckets.map(bucket => bucket !== current ? bucket : {
+    ...current,
+    primary: tighter(current.primary, update.primary),
+    secondary: tighter(current.secondary, update.secondary),
+    spendControlReached: current.spendControlReached || update.spendControlReached,
+    rateLimitReachedType: current.rateLimitReachedType ?? update.rateLimitReachedType,
+  }) };
+}
+
+function finishControl(task: Task): boolean {
+  if (!task.control) return stopped.has(task.phase);
+  task.phase = task.control === "cancel" ? "cancelled" : "paused";
+  task.reason = task.control === "cancel" ? "用户取消，保留工作树" : "用户暂停，保留工作树";
+  task.control = null;
+  return true;
+}
+
+export class Worker {
+  readonly state: State;
+  readonly options: WorkerOptions;
+  readonly now: () => number;
+
+  constructor(state: State, options: WorkerOptions = {}) {
+    this.state = state;
+    this.options = options;
+    this.now = options.now ?? Date.now;
+  }
+
+  private edit(task: Task, change: (current: Task) => void) {
+    return this.state.update(task.id, change, this.now());
+  }
+
+  async tick(): Promise<Task | undefined> {
+    return this.state.exclusive(async () => {
+      if (this.options.signal?.aborted) return;
+      const task = this.state.all().filter(candidate => !stopped.has(candidate.phase) &&
+        (candidate.next <= this.now() || (candidate.control && !candidate.attempt)))
+        .sort((a, b) => a.next - b.next)[0];
+      if (!task) return;
+      try {
+        return await this.process(task);
+      } catch (error) {
+        const reason = message(error);
+        return this.edit(task, current => {
+          if (!current.attempt && finishControl(current)) return;
+          if (error instanceof AppServerError && error.rateLimited && error.method === "turn/start" &&
+              current.attempt && !current.attempt.turnId) {
+            current.attempt = null;
+            if (finishControl(current)) return;
+            current.phase = "waiting_quota";
+            current.budget = null;
+            current.next = this.now() + recheckMs;
+            current.reason = "服务端拒绝发起回合，等待重新读取额度";
+            return;
+          }
+          if (current.attempt?.verifyStarted || error instanceof AccountError || (current.attempt && current.retries >= 3)) {
+            current.phase = "needs_review";
+            current.reason = current.attempt ? `执行状态待核对，保留工作树。 ${reason}` : reason;
+          } else if (current.attempt) {
+            current.retries++;
+            current.next = this.now() + Math.min(5000 * 2 ** (current.retries - 1), recheckMs);
+            current.reason = `连接中断或回合状态未知，将核对原线程。 ${reason}`;
+          } else if (!finishControl(current)) {
+            current.phase = "waiting_quota";
+            current.retries++;
+            current.next = this.now() + Math.min(recheckMs * 2 ** Math.min(current.retries - 1, 3), 120_000);
+            current.budget = null;
+            current.reason = reason;
+          }
+        });
+      }
+    });
+  }
+
+  private async process(task: Task): Promise<Task> {
+    if (!task.attempt && task.control) return this.edit(task, current => { finishControl(current); });
+    if (!task.attempt && !canRunAt(task.plan, this.now())) return this.waitHours(task);
+    if (!task.baseline && !existsSync(task.worktree)) {
+      mkdirSync(dirname(task.worktree), { recursive: true, mode: 0o700 });
+      initWorktree(task.repo, task.worktree, task.base);
+    }
+    let repo;
+    try {
+      repo = repository(task.worktree);
+    } catch {
+      return this.review(task, "原工作树不可用，请检查工作树地址与 Git 仓库。");
+    }
+    if (repo.path !== task.worktree || repo.common !== task.common) {
+      return this.review(task, "工作树路径或 Git 项目发生变化。");
+    }
+    let currentTree;
+    try {
+      currentTree = snapshot(task.worktree, task.base);
+    } catch {
+      return this.review(task, "无法读取工作树或暂存区，请检查 Git 冲突和文件状态。");
+    }
+    if (currentTree.head !== task.base) return this.review(task, "工作树 HEAD 已变化，请检查保留的改动。");
+    if (!task.attempt) {
+      if (task.baseline ? (currentTree.tree !== task.baseline.tree || currentTree.index !== task.baseline.index)
+        : currentTree.files.length > 0 || currentTree.index !== currentTree.tree) {
+        return this.review(task, "工作树有未登记的改动，已暂停并保留文件。", currentTree);
+      }
+      task = this.edit(task, current => { current.baseline = currentTree; });
+    }
+
+    let unexpectedRequest = "";
+    const server = await AppServer.connect({
+      cwd: task.worktree, command: this.options.command, onServerRequest: method => {
+        if (/approval|requestUserInput|elicitation/i.test(method)) unexpectedRequest = method;
+      },
+    });
+    try {
+      if (task.attempt) {
+        // Recovery may inspect history even when quota is exhausted, but only under the original account.
+        const identity = await server.request("account/read", { refreshToken: false });
+        if (identity.account?.type !== "chatgpt" || (task.identity?.user && hash(identity.userId) !== task.identity.user)) {
+          throw new AccountError("原登录账户不可用，无法核对回合。");
+        }
+        if (!task.identity?.user) await readQuota(server, task, this.now);
+        return await this.reconcile(task, server);
+      }
+
+      const observed = await this.refresh(task, server, task.model ?? task.plan.model ?? null);
+      task = observed.task;
+      let { budget } = observed;
+      let step = this.pick(task, budget);
+      if (!step) return this.waitQuota(task, budget);
+      const config = { ...localPolicy, model: task.model ?? task.plan.model, cwd: task.worktree };
+      const thread = await (task.thread
+        ? server.request("thread/resume", { ...config, threadId: task.thread, excludeTurns: true })
+        : server.request("thread/start", { ...config, ephemeral: false }));
+      if ((task.thread && thread.thread.id !== task.thread) || (task.model && thread.model !== task.model) ||
+          (task.plan.model && task.plan.model !== thread.model)) return this.review(task, "原线程或选定模型无法确认。");
+      if (thread.thread.status?.type === "active") return this.review(task, "同一线程已有活跃回合。");
+
+      task = this.edit(task, current => { current.thread = thread.thread.id; current.model = thread.model; });
+      ({ task, budget } = await this.refresh(task, server, thread.model));
+      step = this.pick(task, budget);
+      if (!step) return this.waitQuota(task, budget);
+      const selected = step;
+      task = this.edit(task, current => {
+        if (finishControl(current)) return;
+        if (!canRunAt(current.plan, this.now()) || this.options.signal?.aborted) return;
+        current.attempt = { id: randomUUID(), step: selected.id, turnId: null, verifyStarted: false };
+        current.phase = "running";
+        current.reason = `执行 ${selected.id}`;
+      });
+      if (!task.attempt) return task;
+      const result = await this.execute(task, selected, server, () => unexpectedRequest);
+      return await this.finish(this.state.get(task.id) ?? task, selected, result.turn, result.closure);
+    } finally {
+      await server.close();
+    }
+  }
+
+  private async refresh(task: Task, server: AppServer, model: string | null) {
+    const observed = await readQuota(server, task, this.now);
+    const budget = budgetFor(observed.snapshot, task.plan, model, this.now());
+    return {
+      budget,
+      task: this.edit(task, current => {
+        current.identity = observed.identity;
+        current.snapshot = observed.snapshot;
+        current.budget = budget;
+        current.retries = 0;
+      }),
+    };
+  }
+
+  private pick(task: Task, budget: Budget) {
+    return chooseStep(task.plan, task.checks.filter(check => check.accepted).map(check => check.step),
+      budget, task.partial ?? undefined);
+  }
+
+  private waitQuota(task: Task, budget: Budget) {
+    return this.edit(task, current => {
+      if (finishControl(current)) return;
+      current.phase = "waiting_quota";
+      current.next = budget.nextCheck;
+      current.reason = budget.band === "normal" || budget.band === "short"
+        ? "当前预算不足以完成可验收的步骤" : budget.reason;
+    });
+  }
+
+  private waitHours(task: Task) {
+    return this.edit(task, current => {
+      if (finishControl(current)) return;
+      current.phase = "waiting_hours";
+      current.reason = "等待允许时段";
+      current.next = nextAllowedAt(current.plan, this.now());
+    });
+  }
+
+  private review(task: Task, reason: string, tree?: Task["unverified"]) {
+    return this.edit(task, current => {
+      if (finishControl(current)) return;
+      current.phase = "needs_review";
+      current.reason = reason;
+      current.unverified = tree;
+    });
+  }
+
+  private async reconcile(task: Task, server: AppServer) {
+    const attempt = task.attempt;
+    if (!attempt || !task.thread) return this.review(task, "缺少原线程或执行意图。");
+    if (attempt.verifyStarted) return this.review(task, "验收过程中退出，需人工核对验收命令的结果。");
+    const { thread } = await server.request("thread/read", { threadId: task.thread, includeTurns: false });
+    const history = await server.request("thread/turns/list", {
+      threadId: task.thread, limit: 1, sortDirection: "desc", itemsView: "full",
+    });
+    const last = history.data[0];
+    const matches = last && (attempt.turnId
+      ? last.id === attempt.turnId
+      : last.items.some(item => item.type === "userMessage" && (item.clientId === attempt.id ||
+          item.content.some(input => input.type === "text" && input.text.startsWith(attemptMarker(attempt.id))))));
+    if (thread.id !== task.thread || thread.status.type === "active" || !matches || last.status === "inProgress") {
+      return this.review(task, "无法确认原回合已结束，保留执行意图供核对。", snapshot(task.worktree, task.base));
+    }
+    const step = task.plan.steps.find(step => step.id === attempt.step);
+    if (!step) return this.review(task, "执行意图引用的步骤已丢失。");
+    return this.finish(task, step, last, attempt.closure);
+  }
+
+  private prompt(task: Task, step: Step) {
+    const last = task.checks.at(-1);
+    const handoff = last ? `上次检查点 ${last.step}，${last.reason}，已知改动 ${JSON.stringify(last.state.files)}。` : "";
+    return [
+      attemptMarker(task.attempt!.id),
+      `项目目标 ${task.plan.goal}`,
+      `本回合只执行步骤 ${step.id}。 ${step.objective}`,
+      `额度预算 ${task.budget?.remaining ?? "未知"}%，档位 ${task.budget?.band}，预留 ${reservePercent}%。`,
+      `交付 ${JSON.stringify(step.artifacts)}。验收 ${JSON.stringify(step.verify)}。回合结束后调度器独立运行验收。`,
+      `收到收尾指令时停在此边界 ${step.safeBoundary}。`,
+      handoff,
+      "只改当前工作树内本步骤需要的文件，保留已有改动。只做本地文件工作。不要提交 Git、打开外部应用、发送消息、部署或调用外部服务。完成后简述产物、验证和下一步，并结束。",
+    ].filter(Boolean).join("\n");
+  }
+
+  private async execute(task: Task, step: Step, server: AppServer, request: () => string) {
+    const attempt = task.attempt!;
+    const threadId = task.thread!;
+    const pollMs = this.options.pollMs ?? 10_000;
+    const graceMs = this.options.graceMs ?? 20_000;
+    let closing: Closure | undefined;
+    let closedAt = 0;
+    let turnId: string | undefined;
+    let lastSnapshot = task.snapshot!;
+    let ending: Turn | undefined;
+    let failure: unknown;
+    let nextPoll = Date.now() + pollMs;
+    let refreshing: Promise<void> | undefined;
+    let accountChanged = false;
+    const early = new Map<string, Turn>();
+    const stop = server.subscribe(event => {
+      if (event.method === "turn/completed" && event.params.threadId === threadId) {
+        if (!turnId) early.set(event.params.turn.id, event.params.turn);
+        else if (turnId === event.params.turn.id) ending = event.params.turn;
+      } else if (event.method === "account/rateLimits/updated") {
+        lastSnapshot = mergeUpdate(event.params.rateLimits, lastSnapshot) ?? lastSnapshot;
+      } else if (event.method === "account/updated" && event.params.reason !== "workspaceRoutingReady") {
+        accountChanged = true;
+      }
+    });
+    const monitor = new AbortController();
+    const startMs = Date.now();
+    try {
+      const { turn } = await server.request("turn/start", {
+        threadId, clientUserMessageId: attempt.id, input: textInput(this.prompt(task, step)),
+        cwd: task.worktree, approvalPolicy: "never",
+        sandboxPolicy: { type: "workspaceWrite", writableRoots: [task.worktree], networkAccess: false,
+          excludeTmpdirEnvVar: true, excludeSlashTmp: true },
+      });
+      turnId = turn.id;
+      ending = early.get(turn.id) ?? (turn.status !== "inProgress" ? turn : undefined);
+      this.edit(task, current => { if (current.attempt) current.attempt.turnId = turn.id; });
+      const connection = server.waitFor(delay(30 * 60_000, undefined, { signal: monitor.signal }), 30 * 60_000,
+        () => new Error("单个回合超过 30 分钟。"));
+      void connection.catch(error => { if (!monitor.signal.aborted) failure = error; });
+
+      while (!ending) {
+        if (failure) throw failure;
+        const current = this.state.get(task.id)!;
+        const now = this.now();
+        const budget = budgetFor(lastSnapshot, task.plan, task.model, now);
+        const requestReason = request();
+        const trigger: Closure | undefined = current.control ? "control"
+          : this.options.signal?.aborted ? "shutdown"
+          : requestReason || accountChanged ? "review"
+          : !canRunAt(task.plan, now) ? "hours"
+          : budget.band === "stop" || budget.band === "unknown" ||
+            (step.cost !== "low" && budget.band === "short") ? "quota"
+          : Date.now() - startMs > 29 * 60_000 ? "shutdown" : undefined;
+
+        if (trigger && !closing) {
+          closing = trigger;
+          closedAt = Date.now() + graceMs;
+          this.edit(task, row => {
+            row.phase = "closing";
+            row.attempt!.closure = trigger;
+            row.reason = `正在收尾 ${closureReason(trigger)}`;
+            row.snapshot = lastSnapshot;
+            row.budget = budget;
+          });
+          void server.request("turn/steer", { threadId, expectedTurnId: turn.id,
+            input: textInput(`立即收尾，停止开启新操作。到达最近安全边界 ${step.safeBoundary} 后，保存产物并报告进度与下一步，然后结束。`),
+          }).catch(() => undefined);
+        }
+        if (closing && Date.now() >= closedAt) {
+          await server.request("turn/interrupt", { threadId, turnId: turn.id }).catch(() => undefined);
+          const deadline = Date.now() + 5000;
+          while (!ending && !failure && Date.now() < deadline) await delay(50);
+          if (!ending) throw new Error("中断后未收到完成通知。");
+          break;
+        }
+        if (!closing && !refreshing && Date.now() >= nextPoll) {
+          nextPoll = Date.now() + pollMs;
+          refreshing = readQuota(server, task, this.now).then(observed => {
+            lastSnapshot = observed.snapshot;
+            this.edit(task, row => { row.snapshot = observed.snapshot; row.budget = budgetFor(lastSnapshot, task.plan, task.model, this.now()); });
+          }).catch(error => {
+            if (error instanceof AccountError) accountChanged = true;
+            else lastSnapshot = { ...lastSnapshot, ordinaryUsageAllowed: null };
+          }).finally(() => { refreshing = undefined; });
+        }
+        await delay(Math.min(pollMs, 150));
+      }
+      return { turn: ending, closure: request() || accountChanged ? "review" as const : closing };
+    } finally {
+      monitor.abort();
+      stop();
+      await refreshing;
+    }
+  }
+
+  private async finish(task: Task, step: Step, turn: Turn, closure?: Closure) {
+    const attempt = task.attempt!;
+    const checked: Verification[] = [];
+    let artifacts = (await Promise.all(step.artifacts.map(path => artifactDigest(task.worktree, path)))).filter(item => item !== null);
+    let accepted = false;
+    const quotaError = ["usageLimitExceeded", "rateLimitExceeded"].includes(String(turn.error?.codexErrorInfo));
+    let reason = closure ? closureReason(closure) : quotaError ? "服务端报告额度限制" : `回合状态 ${turn.status}`;
+    if (turn.status === "completed" && closure !== "review" && artifacts.length === step.artifacts.length &&
+        !this.state.get(task.id)?.control && !this.options.signal?.aborted && canRunAt(task.plan, this.now())) {
+      this.edit(task, current => {
+        current.phase = "validating";
+        current.reason = `验收 ${step.id}`;
+        current.attempt!.verifyStarted = true;
+      });
+      const abort = new AbortController();
+      const watch = setInterval(() => {
+        if (this.state.get(task.id)?.control || this.options.signal?.aborted || !canRunAt(task.plan, this.now())) abort.abort();
+      }, 150);
+      try {
+        for (const argv of step.verify) {
+          if (abort.signal.aborted) break;
+          const result = await verify(task.worktree, argv, abort.signal);
+          checked.push(result);
+          if (result.exitCode !== 0 || result.timedOut) break;
+        }
+      } finally {
+        clearInterval(watch);
+      }
+      artifacts = (await Promise.all(step.artifacts.map(path => artifactDigest(task.worktree, path)))).filter(item => item !== null);
+      accepted = !abort.signal.aborted && checked.length === step.verify.length && artifacts.length === step.artifacts.length &&
+        checked.every(result => result.exitCode === 0 && !result.timedOut);
+      reason = accepted ? "产物存在，验收通过" : "验收未完成或未通过";
+    } else if (!closure && turn.status === "completed") {
+      reason = "产物缺失或当前无法验收";
+    }
+    const ref = `refs/quota-awareness/${task.id}/${attempt.id}`;
+    const tree = snapshot(task.worktree, task.base, ref);
+    if (tree.head !== task.base) return this.review(task, "回合改变了 HEAD，保留产物并等待核对。");
+    const checkpoint: Checkpoint = { attempt: attempt.id, step: step.id, thread: task.thread, turn: turn.id,
+      accepted, at: this.now(), state: tree, ref, artifacts, verification: checked, reason };
+    return this.edit(task, current => {
+      current.checks.push(checkpoint);
+      current.baseline = tree;
+      current.unverified = undefined;
+      current.attempt = null;
+      current.retries = 0;
+      current.partial = accepted ? null : step.id;
+      current.reason = reason;
+      current.next = this.now();
+      if (finishControl(current)) return;
+      if (current.checks.filter(check => check.accepted).length === task.plan.steps.length) {
+        current.phase = "complete";
+        current.reason = "所有步骤均已验收";
+      } else if (closure === "quota" || quotaError) {
+        current.phase = "waiting_quota";
+        current.next += recheckMs;
+      } else if (closure === "hours" || !canRunAt(current.plan, this.now())) {
+        current.phase = "waiting_hours";
+        current.next = nextAllowedAt(current.plan, this.now());
+      } else if (closure === "shutdown" || accepted) {
+        current.phase = "ready";
+      } else {
+        current.phase = "needs_review";
+      }
+    });
+  }
+}
+
+function closureReason(closure: Closure) {
+  return {
+    quota: "额度下降或信号不足",
+    hours: "允许时段已结束",
+    control: "收到用户暂停或取消",
+    review: "账户或权限需要人工核对",
+    shutdown: "服务停止或到达回合时限",
+  }[closure];
+}

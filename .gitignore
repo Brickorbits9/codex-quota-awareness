@@ -2,3 +2,5 @@ node_modules/
 .generated/
 .DS_Store
 .local-codex/
+dist/
+codex-quota-awareness-*.tgz

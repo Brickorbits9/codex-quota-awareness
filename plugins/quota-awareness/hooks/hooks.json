@@ -1,0 +1,10 @@
+{
+  "hooks": {
+    "UserPromptSubmit": [
+      { "hooks": [{ "type": "command", "command": "command -v quota-awareness >/dev/null 2>&1 && quota-awareness hook-context || true", "timeout": 3 }] }
+    ],
+    "PreToolUse": [
+      { "matcher": "^Bash$", "hooks": [{ "type": "command", "command": "command -v quota-awareness >/dev/null 2>&1 && quota-awareness hook-context || true", "timeout": 3 }] }
+    ]
+  }
+}

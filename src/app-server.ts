@@ -8,10 +8,12 @@ import type { ServerNotification } from "../.generated/ServerNotification.ts";
 import type { GetAccountRateLimitsResponse } from "../.generated/v2/GetAccountRateLimitsResponse.ts";
 import type { GetAccountResponse } from "../.generated/v2/GetAccountResponse.ts";
 import type { ThreadResumeResponse } from "../.generated/v2/ThreadResumeResponse.ts";
+import type { ThreadReadResponse } from "../.generated/v2/ThreadReadResponse.ts";
 import type { ThreadStartResponse } from "../.generated/v2/ThreadStartResponse.ts";
 import type { ThreadTurnsListResponse } from "../.generated/v2/ThreadTurnsListResponse.ts";
 import type { TurnInterruptResponse } from "../.generated/v2/TurnInterruptResponse.ts";
 import type { TurnStartResponse } from "../.generated/v2/TurnStartResponse.ts";
+import type { TurnSteerResponse } from "../.generated/v2/TurnSteerResponse.ts";
 import { codexBinary } from "./codex-version.ts";
 
 type Responses = {
@@ -19,9 +21,11 @@ type Responses = {
   "account/read": GetAccountResponse;
   "account/rateLimits/read": GetAccountRateLimitsResponse;
   "thread/start": ThreadStartResponse;
+  "thread/read": ThreadReadResponse;
   "thread/resume": ThreadResumeResponse;
   "thread/turns/list": ThreadTurnsListResponse;
   "turn/start": TurnStartResponse;
+  "turn/steer": TurnSteerResponse;
   "turn/interrupt": TurnInterruptResponse;
 };
 
@@ -49,18 +53,35 @@ function diagnostic(message: string): string {
 export type AppServerOptions = {
   cwd: string;
   command?: { binary: string; args: string[] };
+  onServerRequest?: (method: string) => void;
 };
+
+export class AppServerError extends Error {
+  readonly method: Method;
+  readonly rateLimited: boolean;
+
+  constructor(method: Method, error: { code?: number; message?: string; data?: { codexErrorInfo?: unknown } }) {
+    const reason = typeof error.message === "string" ? error.message : "";
+    const detail = diagnostic(reason);
+    super(`${method} 失败（JSON-RPC ${error.code ?? "未知错误"}）${detail ? `，${detail}` : ""}。`);
+    this.method = method;
+    this.rateLimited = ["usageLimitExceeded", "rateLimitExceeded"].includes(String(error.data?.codexErrorInfo)) ||
+      /\busageLimitExceeded\b|\brateLimitExceeded\b/.test(reason);
+  }
+}
 
 export class AppServer {
   private readonly child: ChildProcessWithoutNullStreams;
   private readonly pending = new Map<number, Pending>();
   private readonly listeners = new Set<Listener>();
   private readonly exited: Promise<Error>;
+  private readonly onServerRequest?: AppServerOptions["onServerRequest"];
   private sequence = 0;
   private failure: Error | undefined;
   private stderr = "";
 
-  private constructor({ cwd, command = { binary: codexBinary, args: ["app-server", "--listen", "stdio://"] } }: AppServerOptions) {
+  private constructor({ cwd, onServerRequest, command = { binary: codexBinary, args: ["app-server", "--listen", "stdio://"] } }: AppServerOptions) {
+    this.onServerRequest = onServerRequest;
     this.child = spawn(command.binary, command.args, { cwd, stdio: "pipe" });
     this.child.stderr.setEncoding("utf8").on("data", chunk => {
       this.stderr = (this.stderr + chunk).slice(-4096);
@@ -125,6 +146,7 @@ export class AppServer {
     if (typeof message.method === "string") {
       if (message.id !== undefined) {
         this.send({ id: message.id, error: { code: -32601, message: "Unsupported server request" } });
+        this.onServerRequest?.(message.method);
         return;
       }
       for (const listener of this.listeners) listener(message as ServerNotification);
@@ -135,9 +157,7 @@ export class AppServer {
     if (!pending) return;
     this.pending.delete(message.id);
     if (message.error) {
-      const { code, message: reason } = message.error as { code?: number; message?: string };
-      const detail = typeof reason === "string" ? diagnostic(reason) : "";
-      pending.reject(new Error(`${pending.method} 失败（JSON-RPC ${code ?? "未知错误"}）${detail ? `，${detail}` : ""}。`));
+      pending.reject(new AppServerError(pending.method, message.error as ConstructorParameters<typeof AppServerError>[1]));
     } else if ("result" in message) {
       pending.resolve(message.result);
     } else {
