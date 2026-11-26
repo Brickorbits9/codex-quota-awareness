@@ -47,6 +47,9 @@ for await (const line of createInterface({ input: process.stdin })) {
         break;
       }
       const rateLimits = windows(stickyLow && config.mode === "drop" ? 7 : config.short, config.weekly);
+      if (config.mode === "poll-race" && active) {
+        send({ method: "account/rateLimits/updated", params: { rateLimits: { limitId: "codex", primary: { usedPercent: 93 } } } });
+      }
       reply({ rateLimits, rateLimitsByLimitId: { codex: rateLimits }, ordinaryUsageAllowed: true, accountId: "fixture-usage" });
       break;
     }
@@ -83,7 +86,9 @@ for await (const line of createInterface({ input: process.stdin })) {
         process.exit(0);
       }
       reply({ turn: { id: turnId, status: "inProgress" } });
-      if (config.mode === "drop" || config.mode === "hold") {
+      if (config.mode === "poll-race") {
+        setTimeout(() => { if (active) complete("failed"); }, 1000).unref();
+      } else if (config.mode === "drop" || config.mode === "hold") {
         if (config.mode === "drop") {
           stickyLow = true;
           for (let n = 0; n < 2; n++) {

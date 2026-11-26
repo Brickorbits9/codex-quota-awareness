@@ -312,6 +312,7 @@ export class Worker {
     let failure: unknown;
     let nextPoll = Date.now() + pollMs;
     let refreshing: Promise<void> | undefined;
+    const updatesDuringRead: RateLimitSnapshot[] = [];
     let accountChanged = false;
     const early = new Map<string, Turn>();
     const stop = server.subscribe(event => {
@@ -320,6 +321,7 @@ export class Worker {
         else if (turnId === event.params.turn.id) ending = event.params.turn;
       } else if (event.method === "account/rateLimits/updated") {
         lastSnapshot = mergeUpdate(event.params.rateLimits, lastSnapshot) ?? lastSnapshot;
+        if (refreshing) updatesDuringRead.push(event.params.rateLimits);
       } else if (event.method === "account/updated" && event.params.reason !== "workspaceRoutingReady") {
         accountChanged = true;
       }
@@ -378,12 +380,14 @@ export class Worker {
         if (!closing && !refreshing && Date.now() >= nextPoll) {
           nextPoll = Date.now() + pollMs;
           refreshing = readQuota(server, task, this.now).then(observed => {
-            lastSnapshot = observed.snapshot;
-            this.edit(task, row => { row.snapshot = observed.snapshot; row.budget = budgetFor(lastSnapshot, task.plan, task.model, this.now()); });
+            if (closing) return;
+            // A rolling update may arrive before the reply to an older full read.
+            lastSnapshot = updatesDuringRead.reduce((snapshot, update) => mergeUpdate(update, snapshot) ?? snapshot, observed.snapshot);
+            this.edit(task, row => { row.snapshot = lastSnapshot; row.budget = budgetFor(lastSnapshot, task.plan, task.model, this.now()); });
           }).catch(error => {
             if (error instanceof AccountError) accountChanged = true;
             else lastSnapshot = { ...lastSnapshot, ordinaryUsageAllowed: null };
-          }).finally(() => { refreshing = undefined; });
+          }).finally(() => { updatesDuringRead.length = 0; refreshing = undefined; });
         }
         await delay(Math.min(pollMs, 150));
       }

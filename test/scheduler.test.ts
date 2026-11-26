@@ -123,6 +123,16 @@ test("a lost turn/start response is reconciled by its persisted marker with no r
   assert.equal(s.count("turn/start"), 2);
 });
 
+test("an in-flight full quota reply cannot overwrite a newer low-quota notification", async t => {
+  const s = setup(t);
+  s.settings("poll-race", 25);
+  const task = await s.tick();
+  assert.equal(task?.phase, "waiting_quota");
+  assert.equal(task?.budget?.remaining, 7);
+  assert.equal(s.count("turn/steer"), 1);
+  assert.equal(s.count("turn/interrupt"), 1);
+});
+
 test("an unknown dispatch remains on hold, including after an explicit resume requests reconciliation", async t => {
   const s = setup(t);
   s.settings("ambiguous");

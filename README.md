@@ -14,7 +14,7 @@ export QUOTA_CODEX_BIN="$PWD/.local-codex/node_modules/.bin/codex"
 "$QUOTA_CODEX_BIN" login status
 ```
 
-已有对应版本时可跳过独立副本步骤。退出终端后，如仍需使用该副本，在新的终端里重新设置 `QUOTA_CODEX_BIN`。下载包附带可直接安装的 `codex-quota-awareness-0.2.0.tgz`。从 Git 源码安装时，先生成协议并编译。
+已有对应版本时可跳过独立副本步骤。退出终端后，如仍需使用该副本，在新的终端里重新设置 `QUOTA_CODEX_BIN`。下载包附带可直接安装的 `codex-quota-awareness-0.2.1.tgz`。从 Git 源码安装时，先生成协议并编译。
 
 ```sh
 npm ci
@@ -23,7 +23,7 @@ npm run build
 npm install -g .
 ```
 
-使用下载包可直接运行 `npm install -g ./codex-quota-awareness-0.2.0.tgz`。安装后先验证额度和线程，再启用后台调度。
+使用下载包可直接运行 `npm install -g ./codex-quota-awareness-0.2.1.tgz`。安装后先验证额度和线程，再启用后台调度。
 
 ```sh
 quota-awareness limits
