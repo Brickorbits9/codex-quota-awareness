@@ -1,6 +1,6 @@
 {
   "name": "quota-awareness",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "description": "分步执行本地 Codex 任务，按 ChatGPT 额度保存检查点和恢复工作。",
   "skills": "./skills/",
   "hooks": "./hooks/hooks.json",

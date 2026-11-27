@@ -65,6 +65,12 @@ test("an explicit account denial prevents thread and turn creation", async t => 
   await assert.rejects(probeRestart(await makeOptions(t, "blocked")), /试验回合未启动/);
 });
 
+test("a probe requires explicit quota permission even after thread creation", async t => {
+  for (const scenario of ["unknown", "blocked-after-thread"]) {
+    await assert.rejects(probeRestart(await makeOptions(t, scenario)), /试验回合未启动/);
+  }
+});
+
 test("a depleted weekly window blocks the probe even when the short window has room", async t => {
   await assert.rejects(probeRestart(await makeOptions(t, "low")), /余量不超过 8%/);
 });

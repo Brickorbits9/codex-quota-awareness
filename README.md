@@ -14,7 +14,7 @@ export QUOTA_CODEX_BIN="$PWD/.local-codex/node_modules/.bin/codex"
 "$QUOTA_CODEX_BIN" login status
 ```
 
-已有对应版本时可跳过独立副本步骤。退出终端后，如仍需使用该副本，在新的终端里重新设置 `QUOTA_CODEX_BIN`。下载包附带可直接安装的 `codex-quota-awareness-0.2.1.tgz`。从 Git 源码安装时，先生成协议并编译。
+已有对应版本时可跳过独立副本步骤。退出终端后，如仍需使用该副本，在新的终端里重新设置 `QUOTA_CODEX_BIN`。下载包附带可直接安装的 `codex-quota-awareness-0.2.2.tgz`。从 Git 源码安装时，先生成协议并编译。
 
 ```sh
 npm ci
@@ -23,7 +23,7 @@ npm run build
 npm install -g .
 ```
 
-使用下载包可直接运行 `npm install -g ./codex-quota-awareness-0.2.1.tgz`。安装后先验证额度和线程，再启用后台调度。
+使用下载包可在解压后的外层目录运行 `npm install -g ./codex-quota-awareness-0.2.2.tgz`。安装后先验证额度和线程，再启用后台调度。
 
 ```sh
 quota-awareness limits
@@ -32,6 +32,23 @@ quota-awareness install-agent
 ```
 
 `probe` 会在额度足够时消耗一次短回合，重启 App Server 并核对原线程历史。 `watch --seconds 60` 可观察额度滚动通知，并在结束时补查。 `install-agent` 在当前 macOS 用户下安装后台调度器。加 `--notify` 可在进入额度等待、恢复或完成时接收本机通知。服务会记住安装时的 Codex 路径，在登录后启动，每 5 秒扫描本地待办，到检查时间才读额度。机器休眠期间任务等待唤醒。卸载后台服务用 `quota-awareness uninstall-agent`，任务数据与 worktree 会保留。
+
+### 两步实机验收
+
+在解压出的 `codex-quota-awareness` 源码目录执行以下命令。样例使用单独的临时 Git 仓库和状态目录，正常完成需要两个模型回合。样例的执行时段是北京时间 09:00–23:00。
+
+```sh
+quota_sample_dir=$(mktemp -d "${TMPDIR:-/tmp}/quota-example.XXXXXX")
+git init -q "$quota_sample_dir/repo"
+git -C "$quota_sample_dir/repo" -c core.hooksPath=/dev/null -c commit.gpgsign=false \
+  -c user.name=Sample -c user.email=sample@example.test commit --allow-empty -qm sample
+quota-awareness run examples/two-step.json --cwd "$quota_sample_dir/repo" --state-dir "$quota_sample_dir/state"
+quota-awareness tick --state-dir "$quota_sample_dir/state"
+quota_sample_task=$(quota-awareness status --state-dir "$quota_sample_dir/state" | awk 'NR == 1 { print $1 }')
+quota-awareness status "$quota_sample_task" --state-dir "$quota_sample_dir/state"
+```
+
+验收报告应显示 `已验收 2/2`，报告所列工作树应包含 `quota-example/message.txt` 和 `quota-example/show.mjs`。如果进入额度等待，保留样例目录，到报告所列的检查时间后再次运行同一条 `tick`。自然重置验收需在已启用后台调度的任务上观察恢复，无需手动执行 `tick`。
 
 ### 在 Codex 安装插件
 
@@ -65,7 +82,7 @@ quota-awareness cancel <任务ID>
 
 - 每次发起新回合前确认同一登录账户、有效的额度快照、指定的工作时段和仍待完成的步骤。默认要求 5 小时和 7 天两个窗口，按接口实际返回的时长识别。模型有单独计量桶时可在计划里指定 `limitId`，调度器也识别服务端标注为当前模型的桶。
 - 余量大于 20% 时，按依赖和优先级选择预算允许的步骤。余量高于 8% 且不超过 20% 时，只选择有足够收尾空间的低成本步骤。成本档是开发期估计值，单位为额度百分点，分别为 3、10、20，另预留 8 个百分点。任务要提前切成可独立验收的小步骤。
-- 余量触及 8%、窗口信息缺失或后端拒绝用量时，停止派发。活跃回合收到收尾指令，默认 20 秒后仍在运行则请求中断。恢复由完整读取确认，滚动通知和预计重置时间用于判断是否要收紧预算或重新检查。
+- 余量触及 8%、窗口信息缺失或后端拒绝用量时，停止派发。活跃回合收到收尾指令，默认 20 秒后仍在运行则请求中断。额度读取期间收到的低额度通知会收紧本轮预算。派发前收到登录账户变动则暂停核对。恢复由完整读取确认。
 - 同一状态目录同时只能有一个执行器派工，同一 Git 仓库只能有一个活动任务。恢复会核对原线程和未确认回合，已有验收结果会保留。原线程或账户无法确认时等待核对。首版不自动开启替代线程。
 - 首版面向本机 Git 工作树的文件开发。原生 Work 和 Computer Use 可用本地报告做进度交接，自动控制与续跑需要各入口的真实验证。
 

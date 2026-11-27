@@ -65,7 +65,7 @@ function checkProbeLimits(snapshot: Awaited<ReturnType<typeof readLimits>>, mode
     .filter(percent => typeof percent === "number");
   const blocked = relevant.some(bucket =>
     bucket.spendControlReached === true || bucket.rateLimitReachedType);
-  if (snapshot.ordinaryUsageAllowed === false || blocked || remaining.length === 0) {
+  if (snapshot.ordinaryUsageAllowed !== true || blocked || remaining.length === 0) {
     throw new Error("额度快照显示当前无法探查，或缺少有效窗口数据。试验回合未启动。");
   }
   if (remaining.some(percent => percent <= 8)) {
@@ -114,7 +114,7 @@ async function runInitialProbe(options: AppServerOptions, requestedModel?: strin
     const { thread, model } = await server.request("thread/start", {
       ...readOnly, cwd: options.cwd, ephemeral: false, model: requestedModel,
     });
-    checkProbeLimits(before, model);
+    checkProbeLimits(await readLimits(server), model);
     const turn = await runOneTurn(server, thread.id);
     if (turn.status !== "completed") {
       const reason = turn.error?.codexErrorInfo;

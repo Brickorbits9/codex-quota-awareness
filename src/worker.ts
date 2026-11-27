@@ -167,11 +167,17 @@ export class Worker {
     }
 
     let unexpectedRequest = "";
+    let accountChanged = false;
     const server = await AppServer.connect({
       cwd: task.worktree, command: this.options.command, onServerRequest: method => {
         if (/approval|requestUserInput|elicitation/i.test(method)) unexpectedRequest = method;
       },
     });
+    const stopWatchingAccount = server.subscribe(event => {
+      if (event.method === "account/updated" && event.params.reason !== "workspaceRoutingReady") accountChanged = true;
+    });
+    const needsReview = () => accountChanged || Boolean(unexpectedRequest);
+    const reviewReason = "派发前账户或权限发生变化，需要人工核对。";
     try {
       if (task.attempt) {
         // Recovery may inspect history even when quota is exhausted, but only under the original account.
@@ -180,24 +186,28 @@ export class Worker {
           throw new AccountError("原登录账户不可用，无法核对回合。");
         }
         if (!task.identity?.user) await readQuota(server, task, this.now);
+        if (needsReview()) return this.review(task, reviewReason);
         return await this.reconcile(task, server);
       }
 
       const observed = await this.refresh(task, server, task.model ?? task.plan.model ?? null);
       task = observed.task;
       let { budget } = observed;
+      if (needsReview()) return this.review(task, reviewReason);
       let step = this.pick(task, budget);
       if (!step) return this.waitQuota(task, budget);
       const config = { ...localPolicy, model: task.model ?? task.plan.model, cwd: task.worktree };
       const thread = await (task.thread
         ? server.request("thread/resume", { ...config, threadId: task.thread, excludeTurns: true })
         : server.request("thread/start", { ...config, ephemeral: false }));
+      if (needsReview()) return this.review(task, reviewReason);
       if ((task.thread && thread.thread.id !== task.thread) || (task.model && thread.model !== task.model) ||
           (task.plan.model && task.plan.model !== thread.model)) return this.review(task, "原线程或选定模型无法确认。");
       if (thread.thread.status?.type === "active") return this.review(task, "同一线程已有活跃回合。");
 
       task = this.edit(task, current => { current.thread = thread.thread.id; current.model = thread.model; });
       ({ task, budget } = await this.refresh(task, server, thread.model));
+      if (needsReview()) return this.review(task, reviewReason);
       step = this.pick(task, budget);
       if (!step) return this.waitQuota(task, budget);
       const selected = step;
@@ -209,25 +219,35 @@ export class Worker {
         current.reason = `执行 ${selected.id}`;
       });
       if (!task.attempt) return task;
-      const result = await this.execute(task, selected, server, () => unexpectedRequest);
+      const result = await this.execute(task, selected, server, needsReview);
       return await this.finish(this.state.get(task.id) ?? task, selected, result.turn, result.closure);
     } finally {
+      stopWatchingAccount();
       await server.close();
     }
   }
 
   private async refresh(task: Task, server: AppServer, model: string | null) {
-    const observed = await readQuota(server, task, this.now);
-    const budget = budgetFor(observed.snapshot, task.plan, model, this.now());
-    return {
-      budget,
-      task: this.edit(task, current => {
-        current.identity = observed.identity;
-        current.snapshot = observed.snapshot;
-        current.budget = budget;
-        current.retries = 0;
-      }),
-    };
+    const updates: RateLimitSnapshot[] = [];
+    const stop = server.subscribe(event => {
+      if (event.method === "account/rateLimits/updated") updates.push(event.params.rateLimits);
+    });
+    try {
+      const observed = await readQuota(server, task, this.now);
+      const snapshot = updates.reduce((full, update) => mergeUpdate(update, full) ?? full, observed.snapshot);
+      const budget = budgetFor(snapshot, task.plan, model, this.now());
+      return {
+        budget,
+        task: this.edit(task, current => {
+          current.identity = observed.identity;
+          current.snapshot = snapshot;
+          current.budget = budget;
+          current.retries = 0;
+        }),
+      };
+    } finally {
+      stop();
+    }
   }
 
   private pick(task: Task, budget: Budget) {
@@ -299,7 +319,7 @@ export class Worker {
     ].filter(Boolean).join("\n");
   }
 
-  private async execute(task: Task, step: Step, server: AppServer, request: () => string) {
+  private async execute(task: Task, step: Step, server: AppServer, needsReview: () => boolean) {
     const attempt = task.attempt!;
     const threadId = task.thread!;
     const pollMs = this.options.pollMs ?? 10_000;
@@ -313,7 +333,7 @@ export class Worker {
     let nextPoll = Date.now() + pollMs;
     let refreshing: Promise<void> | undefined;
     const updatesDuringRead: RateLimitSnapshot[] = [];
-    let accountChanged = false;
+    let accountMismatch = false;
     const early = new Map<string, Turn>();
     const stop = server.subscribe(event => {
       if (event.method === "turn/completed" && event.params.threadId === threadId) {
@@ -322,8 +342,6 @@ export class Worker {
       } else if (event.method === "account/rateLimits/updated") {
         lastSnapshot = mergeUpdate(event.params.rateLimits, lastSnapshot) ?? lastSnapshot;
         if (refreshing) updatesDuringRead.push(event.params.rateLimits);
-      } else if (event.method === "account/updated" && event.params.reason !== "workspaceRoutingReady") {
-        accountChanged = true;
       }
     });
     const monitor = new AbortController();
@@ -347,10 +365,9 @@ export class Worker {
         const current = this.state.get(task.id)!;
         const now = this.now();
         const budget = budgetFor(lastSnapshot, task.plan, task.model, now);
-        const requestReason = request();
         const trigger: Closure | undefined = current.control ? "control"
           : this.options.signal?.aborted ? "shutdown"
-          : requestReason || accountChanged ? "review"
+          : needsReview() || accountMismatch ? "review"
           : !canRunAt(task.plan, now) ? "hours"
           : budget.band === "stop" || budget.band === "unknown" ||
             (step.cost !== "low" && budget.band === "short") ? "quota"
@@ -385,13 +402,13 @@ export class Worker {
             lastSnapshot = updatesDuringRead.reduce((snapshot, update) => mergeUpdate(update, snapshot) ?? snapshot, observed.snapshot);
             this.edit(task, row => { row.snapshot = lastSnapshot; row.budget = budgetFor(lastSnapshot, task.plan, task.model, this.now()); });
           }).catch(error => {
-            if (error instanceof AccountError) accountChanged = true;
+            if (error instanceof AccountError) accountMismatch = true;
             else lastSnapshot = { ...lastSnapshot, ordinaryUsageAllowed: null };
           }).finally(() => { updatesDuringRead.length = 0; refreshing = undefined; });
         }
         await delay(Math.min(pollMs, 150));
       }
-      return { turn: ending, closure: request() || accountChanged ? "review" as const : closing };
+      return { turn: ending, closure: needsReview() || accountMismatch ? "review" as const : closing };
     } finally {
       monitor.abort();
       stop();

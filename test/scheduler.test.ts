@@ -133,6 +133,32 @@ test("an in-flight full quota reply cannot overwrite a newer low-quota notificat
   assert.equal(s.count("turn/interrupt"), 1);
 });
 
+test("a low-quota notification during the final quota read blocks dispatch and allows confirmed recovery", async t => {
+  const s = setup(t);
+  s.settings("dispatch-race", 25);
+  const waiting = await s.tick();
+  assert.equal(waiting?.phase, "waiting_quota");
+  assert.equal(waiting?.budget?.remaining, 7);
+  assert.equal(waiting?.attempt, null);
+  assert.equal(s.count("turn/start"), 0);
+  s.settings();
+  s.forward(35_000);
+  const resumed = await s.tick();
+  assert.equal(resumed?.checks[0]?.accepted, true);
+  assert.equal(resumed?.thread, waiting?.thread);
+  assert.equal(s.count("thread/resume"), 1);
+  assert.equal(s.count("turn/start"), 1);
+});
+
+test("an account change during the final quota read blocks dispatch", async t => {
+  const s = setup(t);
+  s.settings("account-race");
+  const task = await s.tick();
+  assert.equal(task?.phase, "needs_review");
+  assert.equal(task?.attempt, null);
+  assert.equal(s.count("turn/start"), 0);
+});
+
 test("an unknown dispatch remains on hold, including after an explicit resume requests reconciliation", async t => {
   const s = setup(t);
   s.settings("ambiguous");

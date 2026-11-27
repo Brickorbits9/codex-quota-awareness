@@ -13,6 +13,7 @@ const settings = () => JSON.parse(readFileSync(scenarioPath, "utf8"));
 const history = () => existsSync(historyPath) ? JSON.parse(readFileSync(historyPath, "utf8")) : [];
 let active;
 let stickyLow = false;
+let quotaReads = 0;
 
 const windows = (short, weekly) => ({
   limitId: "codex",
@@ -47,8 +48,12 @@ for await (const line of createInterface({ input: process.stdin })) {
         break;
       }
       const rateLimits = windows(stickyLow && config.mode === "drop" ? 7 : config.short, config.weekly);
-      if (config.mode === "poll-race" && active) {
+      quotaReads++;
+      if ((config.mode === "poll-race" && active) || (config.mode === "dispatch-race" && quotaReads === 2)) {
         send({ method: "account/rateLimits/updated", params: { rateLimits: { limitId: "codex", primary: { usedPercent: 93 } } } });
+      }
+      if (config.mode === "account-race" && quotaReads === 2) {
+        send({ method: "account/updated", params: { authMode: null, planType: null, reason: null } });
       }
       reply({ rateLimits, rateLimitsByLimitId: { codex: rateLimits }, ordinaryUsageAllowed: true, accountId: "fixture-usage" });
       break;

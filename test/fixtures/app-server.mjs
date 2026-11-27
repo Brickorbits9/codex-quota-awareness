@@ -33,25 +33,30 @@ for await (const line of createInterface({ input: process.stdin })) {
     case "account/read":
       reply({ account: { type: "chatgpt", planType: "plus", email: "private@example.invalid" } });
       break;
-    case "account/rateLimits/read":
+    case "account/rateLimits/read": {
       if (scenario === "disconnect") process.exit(0);
+      reads++;
+      const allowed = scenario === "unknown" ? null : scenario !== "blocked" &&
+        (scenario !== "blocked-after-thread" || reads === 1);
       reply({
         rateLimits: bucket,
         rateLimitsByLimitId: { codex: bucket },
-        ordinaryUsageAllowed: scenario !== "blocked",
+        ordinaryUsageAllowed: allowed,
         accountId: "private-fixture-id",
       });
-      if (++reads === 1 && scenario === "watch") {
+      if (reads === 1 && scenario === "watch") {
         notify("account/rateLimits/updated", { rateLimits: { limitId: "codex", primary: { ...bucket.primary, usedPercent: 51 } } });
       }
       break;
+    }
     case "thread/start":
-      if (["blocked", "low", "watch"].includes(scenario) || params.ephemeral !== false ||
+      if (["blocked", "low", "unknown", "watch"].includes(scenario) || params.ephemeral !== false ||
           params.sandbox !== "read-only" || params.approvalPolicy !== "never") throw new Error("Unexpected thread start");
       reply({ thread, model: params.model ?? "fixture-model" });
       break;
     case "turn/start":
-      if (params.threadId !== thread.id || !params.input[0]?.text.includes("QUOTA_PROBE_OK")) throw new Error("Unexpected probe");
+      if (scenario === "blocked-after-thread" || params.threadId !== thread.id ||
+          !params.input[0]?.text.includes("QUOTA_PROBE_OK")) throw new Error("Unexpected probe");
       history = { pid: process.pid, thread, turn };
       writeFileSync(historyFile, JSON.stringify(history));
       notify("turn/completed", { threadId: "unrelated-thread", turn });
