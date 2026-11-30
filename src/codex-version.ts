@@ -17,7 +17,7 @@ function executableCandidates(command: string): string[]
   );
 }
 
-export function resolveCodexRuntime(): { binary: string; version: string }
+export function resolveCodexRuntime(timeoutMs = 10_000): { binary: string; version: string }
 {
   const configured = process.env.QUOTA_CODEX_BIN;
   const appDirectories = ["/Applications", join(homedir(), "Applications")];
@@ -26,15 +26,18 @@ export function resolveCodexRuntime(): { binary: string; version: string }
     join(directory, "Codex.app", "Contents", "Resources", "codex"),
   ]) : [];
   const candidates = configured ? executableCandidates(configured) : [...executableCandidates("codex"), ...appCandidates];
+  const deadline = Date.now() + timeoutMs;
   for (const binary of new Set(candidates))
   {
+    const remainingMs = deadline - Date.now();
+    if (remainingMs < 1) break;
     try
     {
       accessSync(binary, constants.X_OK);
       const version = execFileSync(binary, ["--version"], {
         encoding: "utf8",
         stdio: ["ignore", "pipe", "ignore"],
-        timeout: 10_000,
+        timeout: remainingMs,
         windowsHide: true,
       }).trim();
       if (/^codex-cli \S+$/.test(version))

@@ -18,12 +18,13 @@ function install()
   const { values } = parseArgs({
     options: {
       prefix: { type: "string", default: join(homedir(), ".local") },
+      "mcp-only": { type: "boolean" },
       help: { type: "boolean" },
     },
   });
   if (values.help)
   {
-    console.log("用法 node scripts/install.mjs [--prefix <npm 安装路径>]");
+    console.log("用法 node scripts/install.mjs [--prefix <npm 安装路径>] [--mcp-only]");
     return;
   }
   if (process.platform === "win32")
@@ -59,9 +60,17 @@ function install()
       environment.CODEX_HOME = resolve(process.env.CODEX_HOME);
       codexEnvironment.push("--env", `CODEX_HOME=${environment.CODEX_HOME}`);
     }
+    const codexOptions = { cwd: project, env: environment, stdio: "inherit" };
     execFileSync(runtime.binary, [
       "mcp", "add", "quota-awareness", ...codexEnvironment, "--", process.execPath, command,
-    ], { cwd: project, env: environment, stdio: "inherit" });
+    ], codexOptions);
+    if (!values["mcp-only"])
+    {
+      const marketplace = join(prefix, "lib", "node_modules", "codex-quota-awareness");
+      execFileSync(runtime.binary, ["plugin", "marketplace", "add", marketplace], codexOptions);
+      execFileSync(runtime.binary, ["plugin", "add", "quota-awareness@quota-awareness-local"], codexOptions);
+      console.log("请在 Codex 设置的 Hooks 中审核额度感知命令，启用自动额度信号。");
+    }
     console.log(`已安装额度感知 MCP。CLI 位于 ${join(prefix, "bin")}。`);
   }
   finally

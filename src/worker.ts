@@ -31,6 +31,38 @@ const localPolicy = {
 const textInput = (text: string) => [{ type: "text" as const, text, text_elements: [] }];
 const message = (e: unknown) => e instanceof Error ? e.message : "运行失败";
 const attemptMarker = (id: string) => `[quota-attempt:${id}]`;
+
+function quotaCheckpointMarker(attemptId: string)
+{
+  return `[quota-checkpoint:${attemptId}]`;
+}
+
+function requestedQuotaCheckpoint(turn: Turn, attemptId: string)
+{
+  const final = turn.items.findLast(item => item.type === "agentMessage");
+  return final?.type === "agentMessage" && (final.phase === "final_answer" || final.phase == null) &&
+    final.text.trimEnd().split("\n").at(-1) === quotaCheckpointMarker(attemptId);
+}
+
+function quotaDeferral(task: Task, now: number): NonNullable<Checkpoint["quotaDeferral"]>
+{
+  const remaining = task.budget?.remaining ?? reservePercent;
+  const resets = task.snapshot?.buckets.filter(bucket => bucket.limitId === "codex" ||
+    (task.plan.limitId && bucket.limitId === task.plan.limitId) ||
+    (task.model && bucket.normalModelSlug === task.model))
+    .flatMap(bucket => [bucket.primary, bucket.secondary])
+    .filter(window => window?.remainingPercent === remaining)
+    .map(window => Date.parse(window?.resetsAt ?? ""))
+    .filter(resetAt => resetAt > now) ?? [];
+  return { remaining, resetAt: resets.length ? Math.max(...resets) : null };
+}
+
+function awaitingQuotaImprovement(task: Task, budget: Budget, now: number)
+{
+  const deferred = task.checks.at(-1)?.quotaDeferral;
+  return deferred && budget.remaining !== null && budget.remaining <= deferred.remaining &&
+    (deferred.resetAt === null || now < deferred.resetAt);
+}
 const hash = (value?: string | null) => value ? createHash("sha256").update(value).digest("hex") : null;
 
 async function readQuota(server: AppServer, task: Task, now: () => number) {
@@ -220,7 +252,18 @@ export class Worker {
       });
       if (!task.attempt) return task;
       const result = await this.execute(task, selected, server, needsReview);
-      return await this.finish(this.state.get(task.id) ?? task, selected, result.turn, result.closure);
+      let completed = result.turn;
+      if (!result.closure && completed.status === "completed" && completed.itemsView !== "full")
+      {
+        const last = await this.latestTurn(server, thread.thread.id);
+        if (last?.id !== completed.id || last.status !== "completed" || last.itemsView !== "full")
+        {
+          throw new Error("原回合完整记录尚不可用，稍后重新读取。");
+        }
+        completed = last;
+      }
+      return await this.finish(this.state.get(task.id) ?? task, selected, completed,
+        needsReview() ? "review" : result.closure);
     } finally {
       stopWatchingAccount();
       await server.close();
@@ -251,6 +294,7 @@ export class Worker {
   }
 
   private pick(task: Task, budget: Budget) {
+    if (awaitingQuotaImprovement(task, budget, this.now())) return undefined;
     return chooseStep(task.plan, task.checks.filter(check => check.accepted).map(check => check.step),
       budget, task.partial ?? undefined);
   }
@@ -260,8 +304,13 @@ export class Worker {
       if (finishControl(current)) return;
       current.phase = "waiting_quota";
       current.next = budget.nextCheck;
-      current.reason = budget.band === "normal" || budget.band === "short"
-        ? "当前预算不足以完成可验收的步骤" : budget.reason;
+      current.reason = budget.reason;
+      if (budget.band === "normal" || budget.band === "short")
+      {
+        current.reason = awaitingQuotaImprovement(current, budget, this.now())
+          ? "额度尚未提高，已保存的步骤继续等待"
+          : "当前预算不足以完成可验收的步骤";
+      }
     });
   }
 
@@ -283,16 +332,21 @@ export class Worker {
     });
   }
 
+  private async latestTurn(server: AppServer, threadId: string)
+  {
+    const { data } = await server.request("thread/turns/list", {
+      threadId, limit: 1, sortDirection: "desc", itemsView: "full",
+    });
+    return data[0];
+  }
+
   private async reconcile(task: Task, server: AppServer) {
     const attempt = task.attempt;
     if (!attempt || !task.thread) return this.review(task, "缺少原线程或执行意图。");
     if (attempt.verifyStarted) return this.review(task, "验收过程中退出，需人工核对验收命令的结果。");
     const { thread } = await server.request("thread/read", { threadId: task.thread, includeTurns: false });
-    const history = await server.request("thread/turns/list", {
-      threadId: task.thread, limit: 1, sortDirection: "desc", itemsView: "full",
-    });
-    const last = history.data[0];
-    const matches = last && (attempt.turnId
+    const last = await this.latestTurn(server, task.thread);
+    const matches = last?.itemsView === "full" && (attempt.turnId
       ? last.id === attempt.turnId
       : last.items.some(item => item.type === "userMessage" && (item.clientId === attempt.id ||
           item.content.some(input => input.type === "text" && input.text.startsWith(attemptMarker(attempt.id))))));
@@ -314,6 +368,7 @@ export class Worker {
       `额度预算 ${task.budget?.remaining ?? "未知"}%，档位 ${task.budget?.band}，预留 ${reservePercent}%。`,
       `交付 ${JSON.stringify(step.artifacts)}。验收 ${JSON.stringify(step.verify)}。回合结束后调度器独立运行验收。`,
       `收到收尾指令时停在此边界 ${step.safeBoundary}。`,
+      `如果判断剩余额度不足以安全完成并验收本步骤，停在安全边界，保留工作树中的已做改动，简述进度和接续点，再在最终回复最后一行单独输出 ${quotaCheckpointMarker(task.attempt!.id)} 并结束回合。仅在主动暂停时使用这行。`,
       handoff,
       "只改当前工作树内本步骤需要的文件，保留已有改动。只做本地文件工作。不要提交 Git、打开外部应用、发送消息、部署或调用外部服务。完成后简述产物、验证和下一步，并结束。",
     ].filter(Boolean).join("\n");
@@ -422,8 +477,13 @@ export class Worker {
     let artifacts = (await Promise.all(step.artifacts.map(path => artifactDigest(task.worktree, path)))).filter(item => item !== null);
     let accepted = false;
     const quotaError = ["usageLimitExceeded", "rateLimitExceeded"].includes(String(turn.error?.codexErrorInfo));
+    const modelDeferred = !closure && turn.status === "completed" && requestedQuotaCheckpoint(turn, attempt.id);
     let reason = closure ? closureReason(closure) : quotaError ? "服务端报告额度限制" : `回合状态 ${turn.status}`;
-    if (turn.status === "completed" && closure !== "review" && artifacts.length === step.artifacts.length &&
+    if (modelDeferred)
+    {
+      reason = "模型判断额度不足，已保存检查点";
+    }
+    else if (turn.status === "completed" && closure !== "review" && artifacts.length === step.artifacts.length &&
         !this.state.get(task.id)?.control && !this.options.signal?.aborted && canRunAt(task.plan, this.now())) {
       this.edit(task, current => {
         current.phase = "validating";
@@ -456,6 +516,7 @@ export class Worker {
     if (tree.head !== task.base) return this.review(task, "回合改变了 HEAD，保留产物并等待核对。");
     const checkpoint: Checkpoint = { attempt: attempt.id, step: step.id, thread: task.thread, turn: turn.id,
       accepted, at: this.now(), state: tree, ref, artifacts, verification: checked, reason };
+    if (modelDeferred) checkpoint.quotaDeferral = quotaDeferral(task, this.now());
     return this.edit(task, current => {
       current.checks.push(checkpoint);
       current.baseline = tree;
@@ -469,7 +530,7 @@ export class Worker {
       if (current.checks.filter(check => check.accepted).length === task.plan.steps.length) {
         current.phase = "complete";
         current.reason = "所有步骤均已验收";
-      } else if (closure === "quota" || quotaError) {
+      } else if (closure === "quota" || quotaError || modelDeferred) {
         current.phase = "waiting_quota";
         current.next += recheckMs;
       } else if (closure === "hours" || !canRunAt(current.plan, this.now())) {

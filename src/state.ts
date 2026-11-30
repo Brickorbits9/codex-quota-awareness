@@ -23,6 +23,7 @@ export type Checkpoint = {
   artifacts: { path: string; sha256: string }[];
   verification: Verification[];
   reason: string;
+  quotaDeferral?: { remaining: number; resetAt: number | null };
 };
 export type Task = {
   id: string;

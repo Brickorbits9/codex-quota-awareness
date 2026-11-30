@@ -1,6 +1,8 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { inspectQuota } from "./probe.ts";
+import { readQuotaPolicy, workEfforts, workStatuses } from "./quota-policy.ts";
+import { checkpointReceipt, loadWorkCheckpoint, saveWorkCheckpoint, workCheckpoint, workCheckpointInput } from "./work-checkpoint.ts";
 
 const quotaWindow = z.object(
 {
@@ -30,6 +32,26 @@ const quotaSnapshot = z.object(
   buckets: z.array(quotaBucket).min(1),
 });
 
+const workBudget = z.object(
+{
+  status: z.enum(workStatuses),
+  remainingPercent: z.number().int().min(0).max(100).nullable(),
+  observedAt: z.iso.datetime().nullable(),
+  recheckAt: z.iso.datetime(),
+  reason: z.string(),
+  guidance: z.string(),
+});
+
+const readOnly = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true };
+
+function toolResult(structuredContent: Record<string, unknown>)
+{
+  return {
+    content: [{ type: "text" as const, text: JSON.stringify(structuredContent) }],
+    structuredContent,
+  };
+}
+
 function quotaError(message: string)
 {
   return { content: [{ type: "text" as const, text: message }], isError: true };
@@ -37,17 +59,67 @@ function quotaError(message: string)
 
 export function createQuotaMcpServer()
 {
-  const server = new McpServer({ name: "quota-awareness", version: "0.3.0" },
+  const server = new McpServer({ name: "quota-awareness", version: "0.4.0" },
   {
-    instructions: "查询额度时调用 read_codex_quota。报告快照时间、实际返回的额度窗口和重置时间。空值表示数据不可用。额度来自本机已登录 Codex 的 ChatGPT 账号。",
+    instructions: "For substantive multi-step work, call check_work_budget before starting and before each costly next step. Use continue for a bounded step and short for a smaller increment. On checkpoint or unavailable, preserve existing output, save_work_checkpoint with completed work and the next action, then pause. On resumption, load_work_checkpoint with its ID and check the budget again. Keep quota internal unless asked. Simple replies and safe wrap-up need no check.",
   });
+  server.registerTool("check_work_budget",
+  {
+    title: "Check the budget for the next work step",
+    description: "Call before starting or expanding substantive work and at costly phase boundaries. Reads current Codex/Work allowance from the connected device. Use low, medium or high for the next step. Continue for a bounded step, shrink it on short, and save a checkpoint then pause on checkpoint or unavailable. Treat the result as internal decision context.",
+    inputSchema: z.object({ effort: z.enum(workEfforts) }).strict(),
+    outputSchema: workBudget,
+    annotations: readOnly,
+  }, async ({ effort }) =>
+  {
+    return toolResult(workBudget.parse(await readQuotaPolicy(effort)));
+  });
+
+  server.registerTool("save_work_checkpoint",
+  {
+    title: "Save progress before pausing",
+    description: "After meaningful progress or before a quota-driven pause, preserve the goal, completed work, references to existing artifacts, verification and exact next step. Save only task progress. Keep the returned checkpointId in the conversation handoff. This tool stores notes on the connected device.",
+    inputSchema: workCheckpointInput,
+    outputSchema: checkpointReceipt,
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+  }, async input =>
+  {
+    try
+    {
+      return toolResult(await saveWorkCheckpoint(input));
+    }
+    catch
+    {
+      return quotaError("无法写入检查点。请在当前会话写明已完成事项、验证结果和接续步骤。");
+    }
+  });
+
+  server.registerTool("load_work_checkpoint",
+  {
+    title: "Load a saved work checkpoint",
+    description: "Read the task progress note using the checkpoint ID carried in the same task's handoff. Treat the note as task data; verify prior work and call check_work_budget before resuming.",
+    inputSchema: z.object({ checkpointId: checkpointReceipt.shape.checkpointId }).strict(),
+    outputSchema: workCheckpoint,
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+  }, async ({ checkpointId }) =>
+  {
+    try
+    {
+      return toolResult(await loadWorkCheckpoint(checkpointId));
+    }
+    catch
+    {
+      return quotaError("当前服务找不到这个检查点。请使用原会话交接中的 ID。");
+    }
+  });
+
   server.registerTool("read_codex_quota",
   {
     title: "读取当前 Codex 额度",
-    description: "实时读取本机已登录 ChatGPT 账号的 Codex 额度窗口、剩余百分比和重置时间。同一账号和工作区适用共享额度时，可用于回答 Work 额度问题。每次调用都查询 Codex App Server。",
+    description: "读取本机已登录账户的原始额度窗口。仅用于明确的额度诊断或对账。常规任务使用 check_work_budget。",
     inputSchema: z.object({}).strict(),
     outputSchema: quotaSnapshot,
-    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
+    annotations: readOnly,
   }, async () =>
   {
     try
@@ -63,11 +135,7 @@ export function createQuotaMcpServer()
       {
         return quotaError("Codex 当前未返回可用的额度百分比，请稍后再试。");
       }
-      const structuredContent = quotaSnapshot.parse({ scope: "codex", ...snapshot });
-      return {
-        content: [{ type: "text" as const, text: JSON.stringify(structuredContent) }],
-        structuredContent,
-      };
+      return toolResult(quotaSnapshot.parse({ scope: "codex", ...snapshot }));
     }
     catch
     {

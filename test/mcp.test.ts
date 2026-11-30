@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createServer } from "node:net";
@@ -15,7 +15,11 @@ import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/
 
 const cli = fileURLToPath(new URL("../src/mcp-cli.ts", import.meta.url));
 const fixture = fileURLToPath(new URL("./fixtures/scheduler-codex.mjs", import.meta.url));
-const tool = "read_codex_quota";
+const quotaTool = "read_codex_quota";
+const budgetTool = "check_work_budget";
+const saveTool = "save_work_checkpoint";
+const loadTool = "load_work_checkpoint";
+const toolNames = [budgetTool, loadTool, quotaTool, saveTool].sort();
 
 async function makeFixture(t: TestContext, mode = "fixture")
 {
@@ -23,18 +27,34 @@ async function makeFixture(t: TestContext, mode = "fixture")
   t.after(() => rm(cwd, { recursive: true, force: true }));
   const settings = join(cwd, "settings.json");
   const update = (short: number, weekly: number) => writeFile(settings, JSON.stringify({ mode, short, weekly }));
-  const env = { QUOTA_CODEX_BIN: fixture, QUOTA_FIXTURE_DIR: cwd };
+  const env = { QUOTA_CODEX_BIN: fixture, QUOTA_FIXTURE_DIR: cwd, QUOTA_STATE_DIR: join(cwd, "state") };
   await update(45, 81);
   return { cwd, env, update };
 }
 
-async function readQuota(client: Client)
+async function connectStdio(t: TestContext, cwd: string, env: Record<string, string>, args = [cli, "stdio"])
 {
-  const result = await client.callTool({ name: tool, arguments: {} });
-  assert.notEqual(result.isError, true);
+  const client = new Client({ name: "quota-smoke", version: "1" });
+  const transport = new StdioClientTransport({ command: process.execPath, args, cwd, env });
+  t.after(() => client.close());
+  await client.connect(transport);
+  return client;
+}
+
+async function callTool(client: Client, name: string, args: Record<string, unknown> = {})
+{
+  const result = await client.callTool({ name, arguments: args });
+  assert.notEqual(result.isError, true, JSON.stringify(result));
   assert.doesNotMatch(JSON.stringify(result), /fixture-usage|original-user|accountId|userId/);
   assert.ok("structuredContent" in result);
-  const snapshot = result.structuredContent as {
+  const value = result.structuredContent;
+  assert.ok(value && typeof value === "object" && !Array.isArray(value));
+  return value as Record<string, unknown>;
+}
+
+async function readQuota(client: Client)
+{
+  const snapshot = await callTool(client, quotaTool) as {
     scope: string;
     source: string;
     observedAt: string;
@@ -57,17 +77,17 @@ async function readQuota(client: Client)
   return [bucket.primary.remainingPercent, bucket.secondary.remainingPercent];
 }
 
-test("an MCP stdio client discovers the read-only tool and refreshes its quota from App Server", async t =>
+test("an MCP stdio client discovers the workflow tools and refreshes the legacy quota view", async t =>
 {
   const { cwd, env, update } = await makeFixture(t);
-  const client = new Client({ name: "quota-smoke", version: "1" });
-  const transport = new StdioClientTransport({ command: process.execPath, args: [cli, "stdio"], cwd, env });
-  t.after(() => client.close());
-  await client.connect(transport);
+  const client = await connectStdio(t, cwd, env);
 
   const { tools } = await client.listTools();
-  assert.deepEqual(tools.map(item => item.name), [tool]);
-  assert.equal(tools[0].annotations?.readOnlyHint, true);
+  assert.deepEqual(tools.map(item => item.name).sort(), toolNames);
+  assert.equal(tools.find(item => item.name === budgetTool)?.annotations?.readOnlyHint, true);
+  assert.equal(tools.find(item => item.name === quotaTool)?.annotations?.readOnlyHint, true);
+  assert.equal(tools.find(item => item.name === loadTool)?.annotations?.readOnlyHint, true);
+  assert.equal(tools.find(item => item.name === saveTool)?.annotations?.readOnlyHint, false);
   assert.deepEqual(await readQuota(client), [45, 81]);
   await update(38, 72);
   assert.deepEqual(await readQuota(client), [38, 72]);
@@ -77,17 +97,103 @@ test("an MCP stdio client discovers the read-only tool and refreshes its quota f
   assert.doesNotMatch(calls, /thread\/start|turn\/start/);
 });
 
-test("an App Server outage is surfaced as a tool error without invented quota", async t =>
+test("work budget refreshes at each boundary and requests a checkpoint when either window reaches 8%", async t =>
+{
+  const { cwd, env, update } = await makeFixture(t);
+  const client = await connectStdio(t, cwd, env);
+
+  const initial = await callTool(client, budgetTool, { effort: "medium" });
+  assert.equal(initial.status, "continue");
+  assert.equal(initial.remainingPercent, 45);
+  assert.ok(typeof initial.observedAt === "string");
+  assert.ok(Math.abs(Date.now() - Date.parse(initial.observedAt)) < 10_000);
+  assert.ok(!("snapshot" in initial));
+
+  await update(15, 81);
+  const reduced = await callTool(client, budgetTool, { effort: "low" });
+  assert.equal(reduced.status, "short");
+  assert.equal(reduced.remainingPercent, 15);
+
+  await update(45, 8);
+  const depleted = await callTool(client, budgetTool, { effort: "low" });
+  assert.equal(depleted.status, "checkpoint");
+  assert.equal(depleted.remainingPercent, 8);
+  assert.ok(typeof depleted.recheckAt === "string");
+  assert.ok(Date.parse(depleted.recheckAt) > Date.now());
+  assert.ok(depleted.reason);
+  assert.ok(depleted.guidance);
+
+  const calls = await readFile(join(cwd, "calls.jsonl"), "utf8");
+  assert.equal(calls.match(/account\/rateLimits\/read/g)?.length, 3);
+  assert.doesNotMatch(calls, /thread\/start|turn\/start/);
+});
+
+test("an App Server outage returns an unavailable budget without invented quota", async t =>
 {
   const { cwd, env } = await makeFixture(t, "network");
-  const client = new Client({ name: "quota-smoke", version: "1" });
-  const transport = new StdioClientTransport({ command: process.execPath, args: [cli], cwd, env });
-  t.after(() => client.close());
-  await client.connect(transport);
+  const client = await connectStdio(t, cwd, env, [cli]);
 
-  const result = await client.callTool({ name: tool, arguments: {} });
+  const budget = await callTool(client, budgetTool, { effort: "high" });
+  assert.equal(budget.status, "unavailable");
+  assert.equal(budget.remainingPercent, null);
+  assert.ok(budget.reason);
+  assert.ok(budget.guidance);
+
+  const result = await client.callTool({ name: quotaTool, arguments: {} });
   assert.equal(result.isError, true);
   assert.doesNotMatch(JSON.stringify(result), /remainingPercent|fixture-usage|original-user/);
+});
+
+test("checkpoint state survives a new MCP process and an unknown checkpoint ID reveals no state", async t =>
+{
+  const { cwd, env } = await makeFixture(t, "network");
+  const first = await connectStdio(t, cwd, env);
+  const checkpoint = {
+    goal: "完成资料核对",
+    completed: ["读取要求", "核对目录"],
+    nextStep: "重新检查缺失条目",
+    artifacts: ["核对记录.md"],
+    verification: "现有条目已通过复核",
+  };
+  const saved = await callTool(first, saveTool, checkpoint);
+  assert.ok(typeof saved.checkpointId === "string");
+  assert.ok(typeof saved.savedAt === "string");
+  assert.ok(Math.abs(Date.now() - Date.parse(saved.savedAt)) < 10_000);
+  await first.close();
+
+  const second = await connectStdio(t, cwd, env);
+  const restored = await callTool(second, loadTool, { checkpointId: saved.checkpointId });
+  assert.equal(restored.checkpointId, saved.checkpointId);
+  assert.equal(restored.savedAt, saved.savedAt);
+  for (const [key, value] of Object.entries(checkpoint))
+  {
+    assert.deepEqual(restored[key], value);
+  }
+
+  const lastCharacter = saved.checkpointId.at(-1);
+  const guessedId = saved.checkpointId.slice(0, -1) + (lastCharacter === "0" ? "1" : "0");
+  const missing = await second.callTool({ name: loadTool, arguments: { checkpointId: guessedId } });
+  assert.equal(missing.isError, true);
+  assert.doesNotMatch(JSON.stringify(missing), /完成资料核对|核对记录/);
+  await assert.rejects(readFile(join(cwd, "calls.jsonl")), { code: "ENOENT" });
+});
+
+test("invalid effort and checkpoint fields are rejected before reading quota or storing a checkpoint", async t =>
+{
+  const { cwd, env } = await makeFixture(t);
+  const client = await connectStdio(t, cwd, env);
+  const inputs = [
+    { name: budgetTool, arguments: { effort: "extreme" } },
+    { name: saveTool, arguments: { goal: "", completed: [], nextStep: "继续核对" } },
+    { name: saveTool, arguments: { goal: "核对资料", completed: [], nextStep: "x".repeat(8192) } },
+    { name: loadTool, arguments: { checkpointId: "../settings.json" } },
+  ];
+  for (const input of inputs)
+  {
+    assert.equal((await client.callTool(input)).isError, true);
+  }
+  await assert.rejects(readFile(join(cwd, "calls.jsonl")), { code: "ENOENT" });
+  await assert.rejects(readdir(env.QUOTA_STATE_DIR), { code: "ENOENT" });
 });
 
 async function reservePort()
@@ -151,6 +257,8 @@ test("Streamable HTTP rejects missing or incorrect credentials and returns quota
   });
   t.after(() => client.close());
   await client.connect(transport);
-  assert.deepEqual((await client.listTools()).tools.map(item => item.name), [tool]);
-  assert.deepEqual(await readQuota(client), [45, 81]);
+  assert.deepEqual((await client.listTools()).tools.map(item => item.name).sort(), toolNames);
+  const budget = await callTool(client, budgetTool, { effort: "medium" });
+  assert.equal(budget.status, "continue");
+  assert.equal(budget.remainingPercent, 45);
 });

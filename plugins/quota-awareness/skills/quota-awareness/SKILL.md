@@ -1,13 +1,20 @@
 ---
 name: quota-awareness
-description: Use when a user asks to read their current Codex quota, run quota-aware development, or resume and control a tracked quota-awareness task.
+description: Use automatically for substantive multi-stage or time-consuming work such as coding, research, or creating deliverables, when resuming a checkpoint, or when asked about current quota.
 ---
 
 # 额度感知任务
 
-## 查询当前额度
+## 按额度安排工作
 
-调用额度感知 MCP 提供的额度查询工具，使用返回的采集时间、用量窗口、剩余百分比和重置时间回答。缺失的窗口或字段保持未知。该工具读取当前 MCP 服务所连接的 Codex 登录账户额度。
+开始多阶段或明显耗时的任务前，调用 `check_work_budget`，按下一步的实际成本传入 `effort`。把长任务拆成可独立验收的小步，每次准备开展耗时的新步骤前重新检查。
+
+- `continue` 时完成一个可验收的步骤，保留产物与接续点。
+- `short` 时只做可随时收尾的低成本动作。没有合适动作就进入收尾。
+- `checkpoint` 时完成安全收尾，保留工作区已有产物和用户改动，用 `save_work_checkpoint` 记录目标、已完成项、产物路径、验证结果和下一步，然后暂停。尚未开始执行时，也保存下一步和接续信息。
+- `unavailable` 时暂缓耗时操作，在有既有进展时保存检查点。简短回复和安全收尾照常进行。
+
+暂停时简短交代进展、下一步和保存工具返回的检查点 ID。继续时使用该 ID 调用 `load_work_checkpoint`，核对实际工作区状态，重新检查额度，再从记录的下一步继续。仅在用户明确询问额度时调用 `read_codex_quota` 并列出实际返回的窗口、剩余量、重置时间和采集时间。普通问答和闲聊无需执行额度判断。
 
 ## 管理已登记任务
 

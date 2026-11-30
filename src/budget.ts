@@ -14,7 +14,7 @@ const threshold = 20;
 export const recheckMs = 30_000;
 const freshnessMs = 60_000;
 
-export function budgetFor(snapshot: Snapshot, plan: TaskPlan, model: string | null, now: number): Budget {
+export function budgetFor(snapshot: Snapshot, plan: Pick<TaskPlan, "limitId" | "windowsMinutes">, model: string | null, now: number): Budget {
   const unknown = (reason: string): Budget => ({ band: "unknown", remaining: null, reason, nextCheck: now + recheckMs });
   if (snapshot.ordinaryUsageAllowed === false) {
     return { band: "stop", remaining: null, reason: "服务端拒绝普通额度用量", nextCheck: now + recheckMs };

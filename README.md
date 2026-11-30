@@ -1,6 +1,14 @@
 # 额度感知插件
 
-在 Codex 和 ChatGPT Work 中调用 `read_codex_quota`，读取运行插件的设备上当前 Codex 登录账户的额度。该工具每次从 Codex App Server 的 `account/rateLimits/read` 采集快照，返回采集时间、计量桶、剩余百分比和重置时间。不同套餐可返回不同的用量窗口，缺失字段显示为未知。对使用共享额度的账户，Work 和 Codex 共用同一份套餐额度。应用中显示的数据以运行插件的设备所登录的账户及工作区为准。 [Codex App Server](https://learn.chatgpt.com/docs/app-server) · [Work 与 Codex 用量说明](https://help.openai.com/en/articles/20001516-managing-usage-with-gpt-6-astra-in-work-and-codex)
+额度感知插件把当前用量交给模型判断下一步。模型在多步任务开工和下一项耗时操作前检查额度，根据可用预算继续、缩小步骤，或保存进度后暂停。继续执行时先核对保存的产物，再重新取样。正常推进沿用任务本身的交付方式，暂停时交代已完成内容、验证状态和接续点。
+
+| 模型工具 | 使用时机 |
+| --- | --- |
+| `check_work_budget` | 以 `low`、`medium` 或 `high` 估计下一步规模，读取实时窗口并获得可执行范围 |
+| `save_work_checkpoint` | 在重要产物落地或需要暂停时保存目标、已完成项、已有产物引用、验证和接续动作 |
+| `load_work_checkpoint` | 按同一任务交接中的检查点 ID 取回进度，恢复前重新读额度 |
+
+预算取自本机已登录 Codex 的账户和工作区，使用相关窗口中更紧的限制。适用共享额度时，同一账户和工作区的 Work 可使用这个信号。超过 20% 时按下一步成本和 8% 收尾预留选择步骤。余量低于或等于 20% 时只做能在预留额度外完成的短动作。连短动作都无法完成、服务端限制用量或实时数据未确认时，进入收尾和暂停。 [额度来源](https://learn.chatgpt.com/docs/app-server) · [Work 与 Codex 共享额度](https://help.openai.com/en/articles/20001516-managing-usage-with-gpt-6-astra-in-work-and-codex)
 
 ## 安装到 Codex
 
@@ -12,22 +20,15 @@
 node scripts/install.mjs
 ```
 
-脚本编译并安装 `quota-awareness`、`quota-awareness-mcp`，然后使用 Codex CLI 注册本地 MCP 服务。默认安装路径为 `~/.local`，可通过 `--prefix <绝对路径>` 指定。将安装目录加入 PATH，即可在终端直接使用这两个命令。
+脚本安装 `quota-awareness` 和 `quota-awareness-mcp`，向 Codex 注册 MCP 和本地插件。默认安装在 `~/.local`。使用 `--prefix <绝对路径>` 后，将其 `bin` 目录加入 Codex 进程的 PATH。重开 Codex，在设置的 Hooks 页面信任本插件的命令。启用后，Codex 在普通任务开工前自动把实际预算交给模型，并在执行中抽查额度。只需要 MCP 传输时，可使用 `--mcp-only`。 [Codex Hooks](https://learn.chatgpt.com/docs/hooks)
 
-```sh
-export PATH="$HOME/.local/bin:$PATH"
-quota-awareness limits
-```
+在新会话交给 Codex 一项能独立验收的多步任务。额度足够时验证它完成一个步骤后再判断下一个步骤。额度低时确认它停止开新工作，保留文件及接续记录。用一次性测试夹具覆盖两档行为，无需主动耗尽账户额度。
 
-重新打开 Codex，在新会话发送这条查询请求。
-
-> 调用 read_codex_quota，列出当前可用的额度窗口、剩余百分比和重置时间，并注明采集时间。
-
-MCP 工具只查询额度。独立的终端命令 `quota-awareness limits` 可用来对照输出，`quota-awareness watch --seconds 60` 可观察额度变化通知。
+`quota-awareness limits` 和 MCP 的 `read_codex_quota` 可用于诊断额度来源和窗口。
 
 ## 接入 ChatGPT Work
 
-在支持 Work 和自定义 MCP 插件的 ChatGPT 工作区，使用 OpenAI Secure MCP Tunnel 接入本机的 stdio MCP 服务。Work 使用与本机 Codex 相同的 ChatGPT 账户和工作区。运行中继的设备需要能够访问本机 Codex 登录环境，并保持开机和联网。
+在支持 Work 和自定义 MCP 插件的 ChatGPT 工作区，使用 OpenAI Secure MCP Tunnel 接入本机的 stdio MCP 服务。Work 使用与本机 Codex 相同的 ChatGPT 账户和工作区。运行中继的设备需要能够访问本机 Codex 登录环境，并保持开机和联网。这个私有连接可查询该账户的额度和保存任务接续记录。仅在个人工作区安装，或部署为专用账户的私有连接。
 
 1. 在 OpenAI Platform 创建专用 MCP Tunnel，关联目标 ChatGPT 工作区，并在本机安装官方 `tunnel-client`。创建隧道需要 Tunnels Read + Manage，运行中继和选择隧道需要 Tunnels Read + Use。将运行用 API 密钥通过本机安全输入提供给 `CONTROL_PLANE_API_KEY`，并把隧道标识设为 `CONTROL_PLANE_TUNNEL_ID`。查询个人额度时使用个人工作区。 [Secure MCP Tunnel 设置](https://developers.openai.com/api/docs/guides/secure-mcp-tunnels)
 2. 在安装插件的设备上初始化并运行中继。
@@ -43,8 +44,14 @@ MCP 工具只查询额度。独立的终端命令 `quota-awareness limits` 可�
    ```
 
    使用过 `--prefix` 时，将示例中的路径替换为实际的 `quota-awareness-mcp` 绝对路径。如果本机通过 `QUOTA_CODEX_BIN` 指定登录所使用的 Codex，在同一环境启动 `tunnel-client`。
-3. 在 ChatGPT 网页打开 Plugins，点击加号，选择 **Add custom MCP server**。在 **Connection** 选择 **Tunnel** 并选中同一条隧道。按表单完成认证设置，创建私有插件并确认可发现 `read_codex_quota`。 [连接并测试插件](https://developers.openai.com/plugins/deploy/connect-chatgpt)
-4. 打开 ChatGPT Work 会话，启用额度感知插件并发送与 Codex 相同的查询请求。确认工具调用成功，核对模型列出的窗口和采集时间。中继停机时查询不可用。
+3. 在 ChatGPT 网页打开 Plugins，点击加号，选择 **Add custom MCP server**。在 **Connection** 选择 **Tunnel** 并选中同一条隧道。按表单完成认证设置，创建私有插件并确认可发现预算、存档和恢复工具。 [连接并测试插件](https://developers.openai.com/plugins/deploy/connect-chatgpt)
+4. 在 Work 项目的项目指令中一次性加入下方工作规则，或者把 [额度感知技能](plugins/quota-awareness/skills/quota-awareness/SKILL.md) 与已注册的连接打包为私有插件。随后给启用了插件的 Work 会话分派正常任务，核对工具记录是否显示开始前查预算、继续或收尾，以及有需要时保存进度。 [ChatGPT 项目指令](https://help.openai.com/en/articles/10169521-projects-in-chatgpt) · [私有插件打包](https://developers.openai.com/plugins/build/plugins)
+
+> 遇到多步任务，开工前和每个新的耗时阶段前调用 check_work_budget，按下一项动作的规模选择 effort。continue 时完成一个可独立验收的步骤，short 时把下一步缩小为可随时收尾的短动作。checkpoint 或 unavailable 时保存产物并调用 save_work_checkpoint，交代接续点后暂停。若当前工作区无法使用存档工具，在本会话留下目标、已完成事项、文件或产物引用、验证结果和最小接续动作。继续同一任务前读取原检查点并重新查额度。只有明确被问到额度时才报告用量数字。
+
+托管 Work 由会话中的模型调用工具并决定收尾。重新进入暂停任务时由模型复查并接续。Codex 本地调度器负责已登记任务的自动唤醒、同线程续跑和 Git 检查点。 [托管 Work 中的 MCP](https://learn.chatgpt.com/docs/extend/mcp)
+
+模型的进度备注写入插件运行设备状态目录下的 `work-checkpoints/`，通过随机检查点 ID 读取。已有代码和文件仍留在原工作区；对受调度任务，完整文件状态由 Git 检查点保存。
 
 ## 其他本地 MCP 客户端
 
@@ -52,7 +59,7 @@ stdio 客户端可直接启动 `quota-awareness-mcp stdio`，命令默认也使�
 
 ## Codex 本地任务调度
 
-调度器在每个步骤前检查额度。任务在独立 Git worktree 中执行，SQLite 保存执行意图、报告和恢复时间。额度不足时保存 Git 检查点，额度恢复后可在任务允许的时段从原线程继续。
+调度器在每个步骤前检查额度。任务在独立 Git worktree 中执行，SQLite 保存执行意图、报告和恢复时间。额度不足时保存 Git 检查点。模型也可以主动在安全边界结束，调度器保留未验收的工作树状态，并在限定窗口重置或确认余量提高后，从原线程接续同一步骤。恢复仍遵循任务允许的工作时段。
 
 本地调度和线程恢复探查使用固定协议版本 `codex-cli 0.172.0-alpha.2`。如果当前 Codex 使用其他版本，可在仓库内放一份独立 CLI。
 
@@ -82,16 +89,16 @@ quota-awareness status "$quota_sample_task" --state-dir "$quota_sample_dir/state
 
 验收报告应显示 `已验收 2/2`，报告所列工作树应包含 `quota-example/message.txt` 和 `quota-example/show.mjs`。如果进入额度等待，保留样例目录，到报告所列的检查时间后再次运行同一条 `tick`。自然重置验收需在已启用后台调度的任务上观察恢复，无需手动执行 `tick`。
 
-### 安装调度技能与 Hooks
+### 从源码单独加载本地插件
 
-如需在 Codex 中使用本地任务调度技能和 Hooks，在仓库根目录添加本地 marketplace。CLI 需要出现在 Codex 进程的 PATH 中。安装后重新打开 Codex，按界面提示审核 Hooks。
+开发本地插件时，可用 Codex CLI 手动添加仓库根目录的 marketplace。安装脚本已包含这个步骤。
 
 ```sh
 "${QUOTA_CODEX_BIN:-codex}" plugin marketplace add "$PWD"
 "${QUOTA_CODEX_BIN:-codex}" plugin add quota-awareness@quota-awareness-local
 ```
 
-插件提供任务拆分、提交和进度交接。Hooks 只在已登记线程的工作树内生效，可给模型补充额度上下文，并在收尾时拦截部分新的依赖安装或构建。核心派工和回合中断由调度器控制。
+普通会话的 Hooks 给模型传递额度决策信号。已登记任务由调度器监控，Hooks 配合收尾并保留工作树。
 
 ## 提交和查看任务
 
@@ -130,4 +137,4 @@ npm test
 npm run build
 ```
 
-测试会通过 MCP 客户端检查工具发现、额度刷新和故障返回，再通过模拟 App Server、真实 Git worktree 和 SQLite 验证任务调度。测试中的额度数据来自本地夹具。
+测试通过 MCP 客户端验证实时采样、降档、暂停和跨会话恢复。调度测试通过模拟 App Server、真实 Git worktree 和 SQLite 验证派发、收尾和保留进度。测试额度来自本地夹具。

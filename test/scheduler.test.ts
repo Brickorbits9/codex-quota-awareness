@@ -46,8 +46,8 @@ function setup(t: TestContext, taskPlan = plan) {
   git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.test", "commit", "-qm", "base");
   let now = Date.now();
   const options = { now: () => now, command: { binary: process.execPath, args: [fixture, dir] }, pollMs: 50, graceMs: 110 };
-  const settings = (mode = "normal", short = 40, weekly = 90, user = "original-user") =>
-    writeFileSync(join(dir, "settings.json"), JSON.stringify({ mode, short, weekly, user }));
+  const settings = (mode = "normal", short = 40, weekly = 90, user = "original-user", shortResetSeconds?: number) =>
+    writeFileSync(join(dir, "settings.json"), JSON.stringify({ mode, short, weekly, user, shortResetSeconds }));
   settings();
   const start = new State(stateDir);
   const task = start.create(repository(repo), taskPlan, now);
@@ -108,6 +108,77 @@ test("25 to 7 percent triggers one steer, one interrupt and preserves both accep
   assert.equal(complete?.phase, "complete");
   assert.deepEqual(complete?.checks.map(check => [check.step, check.accepted]), [["one", true], ["two", false], ["two", true]]);
   assert.equal(new Set(s.calls().filter(call => call.method === "turn/start").map(call => call.thread)).size, 1);
+});
+
+test("a model checkpoint waits for better quota and resumes the same step and thread", async t =>
+{
+  const s = setup(t);
+  await s.tick();
+  s.settings("model-defers", 25);
+  const deferred = await s.tick();
+  const saved = deferred?.checks.at(-1);
+  assert.equal(deferred?.phase, "waiting_quota");
+  assert.equal(deferred?.partial, "two");
+  assert.equal(deferred?.attempt, null);
+  assert.equal(saved?.accepted, false);
+  assert.deepEqual(saved?.verification, []);
+  assert.equal(saved?.quotaDeferral?.remaining, 25);
+  assert.equal(s.git("show", `${saved?.ref}:two.txt`), "partial\n");
+  assert.equal(s.count("turn/steer"), 0);
+  assert.equal(s.count("turn/interrupt"), 0);
+  assert.equal(await s.tick(), undefined);
+
+  s.forward(35_000);
+  s.settings("normal", 25);
+  const same = await s.tick();
+  assert.equal(same?.phase, "waiting_quota");
+  assert.equal(s.count("turn/start"), 2);
+  assert.equal(readFileSync(join(s.task.worktree, "two.txt"), "utf8"), "partial\n");
+
+  s.forward(35_000);
+  s.settings("normal", 35);
+  const done = await s.tick();
+  assert.equal(done?.phase, "complete");
+  assert.deepEqual(done?.checks.map(check => [check.step, check.accepted]), [["one", true], ["two", false], ["two", true]]);
+  assert.equal(new Set(s.calls().filter(call => call.method === "turn/start").map(call => call.thread)).size, 1);
+  assert.equal(s.count("thread/start"), 1);
+});
+
+test("a fresh allowance window lets a checkpoint resume at the same percentage", async t =>
+{
+  const s = setup(t);
+  s.settings("model-defers", 25, 90, "original-user", 20);
+  const deferred = await s.tick();
+  assert.equal(deferred?.phase, "waiting_quota");
+  assert.ok(deferred?.checks[0]?.quotaDeferral?.resetAt);
+  s.forward(35_000);
+  s.settings("normal", 25);
+  const resumed = await s.tick();
+  assert.equal(resumed?.checks[1]?.accepted, true);
+  assert.equal(resumed?.checks[1]?.step, "one");
+  assert.equal(resumed?.thread, deferred.thread);
+});
+
+test("recovery honors a persisted model checkpoint when the turn response was lost", async t =>
+{
+  const s = setup(t);
+  s.settings("model-defers-disconnect");
+  assert.equal((await s.tick())?.phase, "running");
+  s.forward(6000);
+  const deferred = await s.tick();
+  assert.equal(deferred?.phase, "waiting_quota");
+  assert.equal(deferred?.checks[0]?.quotaDeferral?.remaining, 40);
+  assert.equal(s.git("show", `${deferred?.checks[0]?.ref}:one.txt`), "partial one\n");
+  assert.equal(s.count("turn/start"), 1);
+});
+
+test("a checkpoint marker in commentary cannot defer a turn", async t =>
+{
+  const s = setup(t);
+  s.settings("commentary-marker");
+  const done = await s.tick();
+  assert.equal(done?.phase, "ready");
+  assert.equal(done?.checks[0]?.accepted, true);
 });
 
 test("a lost turn/start response is reconciled by its persisted marker with no rerun", async t => {

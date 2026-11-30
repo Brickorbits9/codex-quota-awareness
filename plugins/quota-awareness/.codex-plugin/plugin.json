@@ -1,11 +1,11 @@
 {
   "name": "quota-awareness",
-  "version": "0.3.0",
-  "description": "读取 Work 与 Codex 共用额度，按额度保存本地任务检查点和恢复工作。",
+  "version": "0.4.0",
+  "description": "在多阶段或耗时任务中自动检查 Work 与 Codex 共用额度，按预算选择下一步、保存检查点并接续工作。",
   "skills": "./skills/",
   "hooks": "./hooks/hooks.json",
   "interface": {
     "displayName": "额度感知",
-    "shortDescription": "查询当前额度并按额度分步开发和续跑"
+    "shortDescription": "按实时额度安排工作和恢复断点"
   }
 }

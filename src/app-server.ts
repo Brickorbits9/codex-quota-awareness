@@ -52,6 +52,8 @@ function diagnostic(message: string): string {
 
 export type AppServerOptions = {
   cwd: string;
+  signal?: AbortSignal;
+  runtimeTimeoutMs?: number;
   command?: { binary: string; args: string[] };
   onServerRequest?: (method: string) => void;
 };
@@ -80,9 +82,11 @@ export class AppServer {
   private failure: Error | undefined;
   private stderr = "";
 
-  private constructor({ cwd, onServerRequest, command = { binary: resolveCodexRuntime().binary, args: ["app-server", "--listen", "stdio://"] } }: AppServerOptions) {
+  private constructor({ cwd, signal, runtimeTimeoutMs, onServerRequest, command }: AppServerOptions) {
     this.onServerRequest = onServerRequest;
-    this.child = spawn(command.binary, command.args, { cwd, stdio: "pipe" });
+    const { binary, args } = command ?? { binary: resolveCodexRuntime(runtimeTimeoutMs).binary, args: ["app-server", "--listen", "stdio://"] };
+    signal?.throwIfAborted();
+    this.child = spawn(binary, args, { cwd, stdio: "pipe", signal });
     this.child.stderr.setEncoding("utf8").on("data", chunk => {
       this.stderr = (this.stderr + chunk).slice(-4096);
     });

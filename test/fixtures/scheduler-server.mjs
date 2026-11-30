@@ -15,17 +15,17 @@ let active;
 let stickyLow = false;
 let quotaReads = 0;
 
-const windows = (short, weekly) => ({
+const windows = (short, weekly, shortResetSeconds = 10_000) => ({
   limitId: "codex",
-  primary: { usedPercent: 100 - short, windowDurationMins: 300, resetsAt: Math.floor(Date.now() / 1000) + 10_000 },
+  primary: { usedPercent: 100 - short, windowDurationMins: 300, resetsAt: Math.floor(Date.now() / 1000) + shortResetSeconds },
   secondary: { usedPercent: 100 - weekly, windowDurationMins: 10080, resetsAt: Math.floor(Date.now() / 1000) + 400_000 },
 });
 
 function complete(status) {
-  const turn = { ...active, status, error: null };
+  const turn = { ...active, itemsView: "full", status, error: null };
   writeFileSync(historyPath, JSON.stringify([...history(), turn]));
   active = undefined;
-  send({ method: "turn/completed", params: { threadId: thread.id, turn } });
+  send({ method: "turn/completed", params: { threadId: thread.id, turn: { ...turn, items: [], itemsView: "notLoaded" } } });
 }
 
 for await (const line of createInterface({ input: process.stdin })) {
@@ -47,7 +47,7 @@ for await (const line of createInterface({ input: process.stdin })) {
         send({ id, error: { code: -32000, message: "upstream HTTP 503" } });
         break;
       }
-      const rateLimits = windows(stickyLow && config.mode === "drop" ? 7 : config.short, config.weekly);
+      const rateLimits = windows(stickyLow && config.mode === "drop" ? 7 : config.short, config.weekly, config.shortResetSeconds);
       quotaReads++;
       if ((config.mode === "poll-race" && active) || (config.mode === "dispatch-race" && quotaReads === 2)) {
         send({ method: "account/rateLimits/updated", params: { rateLimits: { limitId: "codex", primary: { usedPercent: 93 } } } });
@@ -82,11 +82,20 @@ for await (const line of createInterface({ input: process.stdin })) {
       active = { id: turnId, items: [{ type: "userMessage", clientId: params.clientUserMessageId, content: params.input }] };
       const text = params.input[0].text;
       if (config.mode === "ambiguous") process.exit(0);
-      if (text.includes("步骤 one。")) writeFileSync("one.txt", "one\n");
-      else if (text.includes("步骤 two。")) writeFileSync("two.txt", config.mode === "drop" ? "partial\n" : "two\n");
+      const voluntary = ["model-defers", "model-defers-disconnect"].includes(config.mode);
+      if (text.includes("步骤 one。")) writeFileSync("one.txt", voluntary ? "partial one\n" : "one\n");
+      else if (text.includes("步骤 two。")) writeFileSync("two.txt", config.mode === "drop" || voluntary ? "partial\n" : "two\n");
       else throw new Error("unexpected task");
-      if (config.mode === "disconnect") {
-        const turn = { ...active, status: "completed", error: null };
+      if (voluntary || config.mode === "commentary-marker")
+      {
+        const marker = text.match(/\[quota-checkpoint:[0-9a-f-]+\]/u)?.[0];
+        if (!marker) throw new Error("missing quota checkpoint marker");
+        const phase = config.mode === "commentary-marker" ? "commentary"
+          : config.mode === "model-defers-disconnect" ? null : "final_answer";
+        active.items.push({ type: "agentMessage", phase, text: `已保存文件。\n${marker}` });
+      }
+      if (config.mode === "disconnect" || config.mode === "model-defers-disconnect") {
+        const turn = { ...active, itemsView: "full", status: "completed", error: null };
         writeFileSync(historyPath, JSON.stringify([...history(), turn]));
         process.exit(0);
       }
