@@ -1,11 +1,11 @@
 {
   "name": "quota-awareness",
-  "version": "0.2.2",
-  "description": "分步执行本地 Codex 任务，按 ChatGPT 额度保存检查点和恢复工作。",
+  "version": "0.3.0",
+  "description": "读取 Work 与 Codex 共用额度，按额度保存本地任务检查点和恢复工作。",
   "skills": "./skills/",
   "hooks": "./hooks/hooks.json",
   "interface": {
     "displayName": "额度感知",
-    "shortDescription": "根据 Codex 额度分步开发和续跑"
+    "shortDescription": "查询当前额度并按额度分步开发和续跑"
   }
 }

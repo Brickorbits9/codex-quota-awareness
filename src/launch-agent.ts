@@ -1,9 +1,9 @@
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, writeFileSync, unlinkSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, isAbsolute, join, resolve } from "node:path";
+import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { codexBinary, checkVersion } from "./codex-version.ts";
+import { checkVersion, resolveCodexRuntime } from "./codex-version.ts";
 
 const label = "dev.codex.quota-awareness";
 const cli = fileURLToPath(new URL(import.meta.url.endsWith(".ts") ? "./cli.ts" : "./cli.js", import.meta.url));
@@ -37,17 +37,16 @@ function launchctl(args: string[]) {
 }
 
 export function installAgent(directory: string, printOnly: boolean, notify: boolean): string {
-  if (printOnly) return renderPlist(directory, codexBinary, process.env.PATH ?? "/usr/bin:/bin", process.execPath, notify);
+  if (printOnly) return renderPlist(directory, process.env.QUOTA_CODEX_BIN || "codex", process.env.PATH ?? "/usr/bin:/bin", process.execPath, notify);
   if (process.platform !== "darwin") throw new Error("LaunchAgent 安装需要 macOS。");
-  checkVersion();
-  const binary = isAbsolute(codexBinary) ? codexBinary : codexBinary.includes("/") ? resolve(codexBinary) :
-    execFileSync("/usr/bin/which", [codexBinary], { encoding: "utf8" }).trim();
+  const runtime = resolveCodexRuntime();
+  checkVersion(runtime);
   const path = plistPath();
   const domain = `gui/${process.getuid!()}`;
   mkdirSync(dirname(path), { recursive: true });
   mkdirSync(directory, { recursive: true, mode: 0o700 });
   const wasInstalled = existsSync(path);
-  const plist = renderPlist(directory, binary, process.env.PATH ?? "/usr/bin:/bin", process.execPath, notify);
+  const plist = renderPlist(directory, runtime.binary, process.env.PATH ?? "/usr/bin:/bin", process.execPath, notify);
   if (wasInstalled && readFileSync(path, "utf8") !== plist) {
     throw new Error("已存在不同配置的 LaunchAgent。先卸载本插件的旧 LaunchAgent 再安装。");
   }

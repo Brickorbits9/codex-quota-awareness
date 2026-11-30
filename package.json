@@ -1,6 +1,6 @@
 {
   "name": "codex-quota-awareness",
-  "version": "0.2.2",
+  "version": "0.3.0",
   "private": true,
   "type": "module",
   "engines": {
@@ -18,7 +18,8 @@
     "typescript": "5.9.3"
   },
   "bin": {
-    "quota-awareness": "dist/src/cli.js"
+    "quota-awareness": "dist/src/cli.js",
+    "quota-awareness-mcp": "dist/src/mcp-cli.js"
   },
   "files": [
     "dist/src",
@@ -26,5 +27,9 @@
     "examples",
     ".agents/plugins/marketplace.json",
     "docs"
-  ]
+  ],
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "1.32.2",
+    "zod": "4.6.7"
+  }
 }

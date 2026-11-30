@@ -1,9 +1,15 @@
 ---
 name: quota-awareness
-description: Use when a user asks for quota-aware local Codex development, resumable project checkpoints, or status and control of a tracked quota-awareness task.
+description: Use when a user asks to read their current Codex quota, run quota-aware development, or resume and control a tracked quota-awareness task.
 ---
 
 # 额度感知任务
+
+## 查询当前额度
+
+调用额度感知 MCP 提供的额度查询工具，使用返回的采集时间、用量窗口、剩余百分比和重置时间回答。缺失的窗口或字段保持未知。该工具读取当前 MCP 服务所连接的 Codex 登录账户额度。
+
+## 管理已登记任务
 
 使用项目的 `quota-awareness` CLI。先运行 `quota-awareness status` 检查已有任务，避免为同一个 Git 项目重复登记。
 

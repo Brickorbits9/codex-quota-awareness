@@ -14,7 +14,7 @@ import type { ThreadTurnsListResponse } from "../.generated/v2/ThreadTurnsListRe
 import type { TurnInterruptResponse } from "../.generated/v2/TurnInterruptResponse.ts";
 import type { TurnStartResponse } from "../.generated/v2/TurnStartResponse.ts";
 import type { TurnSteerResponse } from "../.generated/v2/TurnSteerResponse.ts";
-import { codexBinary } from "./codex-version.ts";
+import { resolveCodexRuntime } from "./codex-version.ts";
 
 type Responses = {
   initialize: InitializeResponse;
@@ -80,7 +80,7 @@ export class AppServer {
   private failure: Error | undefined;
   private stderr = "";
 
-  private constructor({ cwd, onServerRequest, command = { binary: codexBinary, args: ["app-server", "--listen", "stdio://"] } }: AppServerOptions) {
+  private constructor({ cwd, onServerRequest, command = { binary: resolveCodexRuntime().binary, args: ["app-server", "--listen", "stdio://"] } }: AppServerOptions) {
     this.onServerRequest = onServerRequest;
     this.child = spawn(command.binary, command.args, { cwd, stdio: "pipe" });
     this.child.stderr.setEncoding("utf8").on("data", chunk => {

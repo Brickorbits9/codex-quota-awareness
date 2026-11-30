@@ -3,7 +3,7 @@ import { readFile, realpath } from "node:fs/promises";
 import { isAbsolute, relative, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { parseArgs } from "node:util";
-import { checkVersion } from "./codex-version.ts";
+import { checkVersion, resolveCodexRuntime } from "./codex-version.ts";
 import { hookOutput } from "./hook.ts";
 import { installAgent, uninstallAgent } from "./launch-agent.ts";
 import { inspectQuota, probeRestart } from "./probe.ts";
@@ -136,7 +136,7 @@ async function main() {
       throw new Error("--seconds 必须是 1 至 300 的整数。");
     }
     if (values.model !== undefined && !values.model.trim()) throw new Error("--model 不能为空。");
-    const codexVersion = checkVersion();
+    const codexVersion = command === "probe" ? checkVersion() : resolveCodexRuntime().version;
     const result = command === "probe" ? await probeRestart({ cwd }, values.model)
       : await inspectQuota({ cwd }, command === "watch" ? seconds : 0);
     console.log(JSON.stringify({ codexVersion, platform: process.platform, ...result }, null, 2));
