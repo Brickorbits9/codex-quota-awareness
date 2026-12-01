@@ -9,7 +9,7 @@ const bucket = {
   limitId: "codex",
   planType: "plus",
   primary: { usedPercent: 50, windowDurationMins: 300, resetsAt: 1_790_000_000 },
-  secondary: { usedPercent: scenario === "low" ? 93 : 10, windowDurationMins: 10_080, resetsAt: 1_790_604_800 },
+  secondary: { usedPercent: scenario === "low" ? 95 : 10, windowDurationMins: 10_080, resetsAt: 1_790_604_800 },
 };
 const write = message => process.stdout.write(JSON.stringify(message) + "\n");
 const notify = (method, params) => write({ method, params });

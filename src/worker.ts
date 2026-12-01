@@ -424,8 +424,7 @@ export class Worker {
           : this.options.signal?.aborted ? "shutdown"
           : needsReview() || accountMismatch ? "review"
           : !canRunAt(task.plan, now) ? "hours"
-          : budget.band === "stop" || budget.band === "unknown" ||
-            (step.cost !== "low" && budget.band === "short") ? "quota"
+          : budget.band === "stop" || budget.band === "unknown" ? "quota"
           : Date.now() - startMs > 29 * 60_000 ? "shutdown" : undefined;
 
         if (trigger && !closing) {

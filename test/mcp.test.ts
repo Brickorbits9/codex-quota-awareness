@@ -97,7 +97,7 @@ test("an MCP stdio client discovers the workflow tools and refreshes the legacy 
   assert.doesNotMatch(calls, /thread\/start|turn\/start/);
 });
 
-test("work budget refreshes at each boundary and requests a checkpoint when either window reaches 8%", async t =>
+test("work budget refreshes and limits new work by cost and the tighter quota window", async t =>
 {
   const { cwd, env, update } = await makeFixture(t);
   const client = await connectStdio(t, cwd, env);
@@ -109,23 +109,41 @@ test("work budget refreshes at each boundary and requests a checkpoint when eith
   assert.ok(Math.abs(Date.now() - Date.parse(initial.observedAt)) < 10_000);
   assert.ok(!("snapshot" in initial));
 
-  await update(15, 81);
-  const reduced = await callTool(client, budgetTool, { effort: "low" });
-  assert.equal(reduced.status, "short");
-  assert.equal(reduced.remainingPercent, 15);
+  for (const [remaining, effort, status] of [
+    [23, "high", "continue"],
+    [12, "medium", "short"],
+    [13, "medium", "continue"],
+    [8, "high", "short"],
+    [6, "low", "short"],
+  ] as const) {
+    await update(remaining, 81);
+    const decision = await callTool(client, budgetTool, { effort });
+    assert.equal(decision.status, status);
+    assert.equal(decision.remainingPercent, remaining);
+  }
 
-  await update(45, 8);
+  await update(45, 5);
   const depleted = await callTool(client, budgetTool, { effort: "low" });
   assert.equal(depleted.status, "checkpoint");
-  assert.equal(depleted.remainingPercent, 8);
+  assert.equal(depleted.remainingPercent, 5);
   assert.ok(typeof depleted.recheckAt === "string");
   assert.ok(Date.parse(depleted.recheckAt) > Date.now());
   assert.ok(depleted.reason);
   assert.ok(depleted.guidance);
 
   const calls = await readFile(join(cwd, "calls.jsonl"), "utf8");
-  assert.equal(calls.match(/account\/rateLimits\/read/g)?.length, 3);
+  assert.equal(calls.match(/account\/rateLimits\/read/g)?.length, 7);
   assert.doesNotMatch(calls, /thread\/start|turn\/start/);
+});
+
+test("a quota reply slower than the old Work deadline still produces a decision", async t =>
+{
+  const { cwd, env, update } = await makeFixture(t, "slow-budget");
+  await update(8, 81);
+  const client = await connectStdio(t, cwd, env);
+  const decision = await callTool(client, budgetTool, { effort: "low" });
+  assert.equal(decision.status, "short");
+  assert.equal(decision.remainingPercent, 8);
 });
 
 test("an App Server outage returns an unavailable budget without invented quota", async t =>

@@ -85,21 +85,21 @@ test("two accepted steps survive separate CLI processes and keep the source chec
   assert.equal(s.count("turn/start"), 2);
 });
 
-test("25 to 7 percent triggers one steer, one interrupt and preserves both accepted and partial work", async t => {
+test("25 to 3 percent triggers one steer, one interrupt and preserves both accepted and partial work", async t => {
   const s = setup(t);
   await s.tick();
   s.settings("drop", 25);
   const second = await s.tick();
   assert.equal(second?.phase, "waiting_quota");
   assert.deepEqual(second?.checks.map(check => check.accepted), [true, false]);
-  assert.equal(second?.budget?.remaining, 7);
+  assert.equal(second?.budget?.remaining, 3);
   assert.equal(s.count("turn/steer"), 1);
   assert.equal(s.count("turn/interrupt"), 1);
   assert.equal(s.git("show", `${second?.checks[1]?.ref}:two.txt`), "partial\n");
   assert.match(renderReport(second!), /已验收 1\/2/);
   assert.equal(await s.tick(), undefined);
   s.forward(35_000);
-  s.settings("normal", 70, 7);
+  s.settings("normal", 70, 5);
   assert.equal((await s.tick())?.phase, "waiting_quota");
   assert.equal(s.count("turn/start"), 2);
   s.forward(35_000);
@@ -108,6 +108,20 @@ test("25 to 7 percent triggers one steer, one interrupt and preserves both accep
   assert.equal(complete?.phase, "complete");
   assert.deepEqual(complete?.checks.map(check => [check.step, check.accepted]), [["one", true], ["two", false], ["two", true]]);
   assert.equal(new Set(s.calls().filter(call => call.method === "turn/start").map(call => call.thread)).size, 1);
+});
+
+test("the scheduler uses the last affordable low-cost step and can finish an active medium step", async t => {
+  const s = setup(t, { ...plan, steps: [plan.steps[0], { ...plan.steps[1], cost: "medium" }] });
+  s.settings("normal", 5);
+  assert.equal((await s.tick())?.phase, "waiting_quota");
+  assert.equal(s.count("turn/start"), 0);
+  s.forward(35_000);
+  s.settings("normal", 6);
+  assert.equal((await s.tick())?.checks[0]?.accepted, true);
+  s.settings("continue-in-short-band", 13);
+  assert.equal((await s.tick())?.phase, "complete");
+  assert.equal(s.count("turn/steer"), 0);
+  assert.equal(s.count("turn/interrupt"), 0);
 });
 
 test("a model checkpoint waits for better quota and resumes the same step and thread", async t =>
@@ -199,7 +213,7 @@ test("an in-flight full quota reply cannot overwrite a newer low-quota notificat
   s.settings("poll-race", 25);
   const task = await s.tick();
   assert.equal(task?.phase, "waiting_quota");
-  assert.equal(task?.budget?.remaining, 7);
+  assert.equal(task?.budget?.remaining, 3);
   assert.equal(s.count("turn/steer"), 1);
   assert.equal(s.count("turn/interrupt"), 1);
 });
@@ -209,7 +223,7 @@ test("a low-quota notification during the final quota read blocks dispatch and a
   s.settings("dispatch-race", 25);
   const waiting = await s.tick();
   assert.equal(waiting?.phase, "waiting_quota");
-  assert.equal(waiting?.budget?.remaining, 7);
+  assert.equal(waiting?.budget?.remaining, 3);
   assert.equal(waiting?.attempt, null);
   assert.equal(s.count("turn/start"), 0);
   s.settings();

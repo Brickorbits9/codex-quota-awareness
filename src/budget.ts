@@ -9,8 +9,9 @@ export type Budget = {
   reason: string;
   nextCheck: number;
 };
-export const reservePercent = 8;
-const threshold = 20;
+export const reservePercent = 3;
+export const minimumStepPercent = costs.low + reservePercent;
+const minimumMediumStepPercent = costs.medium + reservePercent;
 export const recheckMs = 30_000;
 const freshnessMs = 60_000;
 
@@ -39,10 +40,10 @@ export function budgetFor(snapshot: Snapshot, plan: Pick<TaskPlan, "limitId" | "
     return unknown("窗口余量或重置时间不可用，需要补查");
   }
   const remaining = Math.min(...observed.map(window => window.left as number));
-  const band = remaining <= reservePercent ? "stop" : remaining <= threshold ? "short" : "normal";
-  const secondsToReset = Math.max(...observed.filter(window => (window.left as number) <= reservePercent)
+  const band = remaining <= reservePercent ? "stop" : remaining < minimumMediumStepPercent ? "short" : "normal";
+  const latestReset = Math.max(...observed.filter(window => (window.left as number) < minimumStepPercent)
     .map(window => window.reset));
-  const nextCheck = band === "stop" ? Math.min(now + recheckMs, secondsToReset + 1000) : now + recheckMs;
+  const nextCheck = remaining < minimumStepPercent ? Math.min(now + recheckMs, latestReset + 1000) : now + recheckMs;
   return { band, remaining, nextCheck, reason: band === "stop" ? "窗口余量触及收尾保留额度" : "额度快照已确认" };
 }
 

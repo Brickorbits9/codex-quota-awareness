@@ -1,4 +1,4 @@
-import { budgetFor, recheckMs, reservePercent } from "./budget.ts";
+import { budgetFor, minimumStepPercent, recheckMs, reservePercent } from "./budget.ts";
 import type { Snapshot } from "./budget.ts";
 import { inspectQuota } from "./probe.ts";
 import { costs } from "./task-plan.ts";
@@ -34,7 +34,7 @@ export function evaluateQuotaPolicy(snapshot: Snapshot, effort: WorkEffort, now 
   const { remaining, nextCheck, reason } = budget;
   if (budget.band === "stop") return policyResult("checkpoint", remaining, reason, nextCheck, snapshot);
   if (budget.band === "unknown" || remaining === null) return policyResult("unavailable", remaining, reason, nextCheck, snapshot);
-  if (remaining < costs.low + reservePercent)
+  if (remaining < minimumStepPercent)
   {
     return policyResult("checkpoint", remaining, "当前余量不足以完成一个短步骤并预留收尾空间", nextCheck, snapshot);
   }
@@ -45,13 +45,14 @@ export function evaluateQuotaPolicy(snapshot: Snapshot, effort: WorkEffort, now 
   return policyResult("continue", remaining, reason, nextCheck, snapshot);
 }
 
-export async function readQuotaPolicy(effort: WorkEffort = "low", { cwd = process.cwd(), timeoutMs = 7000 } = {})
+export async function readQuotaPolicy(effort: WorkEffort = "low", { cwd = process.cwd(), timeoutMs = 15_000 } = {})
 {
+  const signal = AbortSignal.timeout(timeoutMs);
   try
   {
     const { account, snapshot } = await inspectQuota({
       cwd,
-      signal: AbortSignal.timeout(timeoutMs),
+      signal,
       runtimeTimeoutMs: timeoutMs,
     });
     if (account.type !== "chatgpt")
@@ -62,7 +63,8 @@ export async function readQuotaPolicy(effort: WorkEffort = "low", { cwd = proces
   }
   catch
   {
-    return policyResult("unavailable", null, "当前无法确认实时额度", Date.now() + recheckMs, null);
+    const reason = signal.aborted ? "读取实时额度超时" : "当前无法确认实时额度";
+    return policyResult("unavailable", null, reason, Date.now() + recheckMs, null);
   }
   return policyResult("unavailable", null, "当前没有可用的额度快照", Date.now() + recheckMs, null);
 }

@@ -72,7 +72,7 @@ test("a probe requires explicit quota permission even after thread creation", as
 });
 
 test("a depleted weekly window blocks the probe even when the short window has room", async t => {
-  await assert.rejects(probeRestart(await makeOptions(t, "low")), /余量不超过 8%/);
+  await assert.rejects(probeRestart(await makeOptions(t, "low")), /余量低于 6%/);
 });
 
 test("disconnecting mid-request fails without starting another App Server", async t => {

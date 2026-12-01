@@ -1,6 +1,7 @@
 import { existsSync, readFileSync, writeFileSync, appendFileSync } from "node:fs";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
+import { setTimeout as delay } from "node:timers/promises";
 
 const directory = process.argv[2];
 const scenarioPath = join(directory, "settings.json");
@@ -14,6 +15,7 @@ const history = () => existsSync(historyPath) ? JSON.parse(readFileSync(historyP
 let active;
 let stickyLow = false;
 let quotaReads = 0;
+const reserveReached = 3;
 
 const windows = (short, weekly, shortResetSeconds = 10_000) => ({
   limitId: "codex",
@@ -47,10 +49,11 @@ for await (const line of createInterface({ input: process.stdin })) {
         send({ id, error: { code: -32000, message: "upstream HTTP 503" } });
         break;
       }
-      const rateLimits = windows(stickyLow && config.mode === "drop" ? 7 : config.short, config.weekly, config.shortResetSeconds);
+      if (config.mode === "slow-budget") await delay(7250);
+      const rateLimits = windows(stickyLow && config.mode === "drop" ? reserveReached : config.short, config.weekly, config.shortResetSeconds);
       quotaReads++;
       if ((config.mode === "poll-race" && active) || (config.mode === "dispatch-race" && quotaReads === 2)) {
-        send({ method: "account/rateLimits/updated", params: { rateLimits: { limitId: "codex", primary: { usedPercent: 93 } } } });
+        send({ method: "account/rateLimits/updated", params: { rateLimits: { limitId: "codex", primary: { usedPercent: 100 - reserveReached } } } });
       }
       if (config.mode === "account-race" && quotaReads === 2) {
         send({ method: "account/updated", params: { authMode: null, planType: null, reason: null } });
@@ -102,11 +105,14 @@ for await (const line of createInterface({ input: process.stdin })) {
       reply({ turn: { id: turnId, status: "inProgress" } });
       if (config.mode === "poll-race") {
         setTimeout(() => { if (active) complete("failed"); }, 1000).unref();
+      } else if (config.mode === "continue-in-short-band") {
+        send({ method: "account/rateLimits/updated", params: { rateLimits: { limitId: "codex", primary: { usedPercent: 89 } } } });
+        setTimeout(() => { if (active) complete("completed"); }, 250).unref();
       } else if (config.mode === "drop" || config.mode === "hold") {
         if (config.mode === "drop") {
           stickyLow = true;
           for (let n = 0; n < 2; n++) {
-            send({ method: "account/rateLimits/updated", params: { rateLimits: { limitId: "codex", primary: { usedPercent: 93 } } } });
+            send({ method: "account/rateLimits/updated", params: { rateLimits: { limitId: "codex", primary: { usedPercent: 100 - reserveReached } } } });
           }
         }
       } else complete("completed");

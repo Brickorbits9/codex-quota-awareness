@@ -2,6 +2,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import type { Turn } from "../.generated/v2/Turn.ts";
 import { AppServer } from "./app-server.ts";
 import type { AppServerOptions } from "./app-server.ts";
+import { minimumStepPercent } from "./budget.ts";
 import { summarizeBucket, summarizeRateLimits } from "./quota.ts";
 
 const marker = "QUOTA_PROBE_OK";
@@ -68,8 +69,8 @@ function checkProbeLimits(snapshot: Awaited<ReturnType<typeof readLimits>>, mode
   if (snapshot.ordinaryUsageAllowed !== true || blocked || remaining.length === 0) {
     throw new Error("额度快照显示当前无法探查，或缺少有效窗口数据。试验回合未启动。");
   }
-  if (remaining.some(percent => percent <= 8)) {
-    throw new Error("相关额度窗口余量不超过 8%，保留剩余额度。试验回合未启动。");
+  if (remaining.some(percent => percent < minimumStepPercent)) {
+    throw new Error(`相关额度窗口余量低于 ${minimumStepPercent}%，保留剩余额度。试验回合未启动。`);
   }
 }
 
