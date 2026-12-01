@@ -7,7 +7,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { test } from "node:test";
 import type { TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
-import { budgetFor, chooseStep } from "../src/budget.ts";
+import { budgetFor, chooseStep, shouldCloseForQuota } from "../src/budget.ts";
 import { renderPlist } from "../src/launch-agent.ts";
 import { renderReport } from "../src/report.ts";
 import { repository } from "../src/repository.ts";
@@ -108,6 +108,51 @@ test("25 to 7 percent triggers one steer, one interrupt and preserves both accep
   assert.equal(complete?.phase, "complete");
   assert.deepEqual(complete?.checks.map(check => [check.step, check.accepted]), [["one", true], ["two", false], ["two", true]]);
   assert.equal(new Set(s.calls().filter(call => call.method === "turn/start").map(call => call.thread)).size, 1);
+});
+
+test("short-quota grace is bounded and never overrides a hard or unknown budget", () => {
+  const step = { cost: "medium" as const, shortQuotaGraceSeconds: 2 };
+  assert.equal(shouldCloseForQuota({ band: "short" }, step, 2999, 1000), false);
+  assert.equal(shouldCloseForQuota({ band: "short" }, step, 3000, 1000), true);
+  assert.equal(shouldCloseForQuota({ band: "normal" }, step, 3400, 1000), false);
+  assert.equal(shouldCloseForQuota({ band: "short" }, step, 3500, 1000), true);
+  assert.equal(shouldCloseForQuota({ band: "stop" }, step, 1000, 1000), true);
+  assert.equal(shouldCloseForQuota({ band: "unknown" }, step, 1000, 1000), true);
+  assert.equal(shouldCloseForQuota({ band: "short" }, { cost: "medium" }, 1000, 1000), true);
+  assert.throws(() => parsePlan({ ...plan, steps: [{ ...plan.steps[0], shortQuotaGraceSeconds: 31 }] }), /shortQuotaGraceSeconds/);
+});
+
+test("a configured active step completes inside the short-quota grace", async t => {
+  const s = setup(t, { ...plan, steps: [plan.steps[0], { ...plan.steps[1], cost: "medium", shortQuotaGraceSeconds: 3 }] });
+  await s.tick();
+  s.settings("soft-drop");
+  const result = await s.tick();
+  assert.equal(result?.phase, "complete");
+  assert.equal(result?.checks.at(-1)?.verification[0]?.exitCode, 0);
+  assert.equal(s.count("turn/steer"), 0);
+  assert.equal(s.count("turn/interrupt"), 0);
+});
+
+test("the same short-quota transition still closes an unconfigured step", async t => {
+  const s = setup(t, { ...plan, steps: [plan.steps[0], { ...plan.steps[1], cost: "medium" }] });
+  await s.tick();
+  s.settings("soft-drop");
+  const result = await s.tick();
+  assert.equal(result?.phase, "waiting_quota");
+  assert.equal(result?.checks.at(-1)?.accepted, false);
+  assert.equal(s.count("turn/steer"), 1);
+  assert.equal(s.count("turn/interrupt"), 1);
+});
+
+test("a hard quota drop bypasses the optional grace for an active step", async t => {
+  const s = setup(t, { ...plan, steps: [plan.steps[0], { ...plan.steps[1], cost: "medium", shortQuotaGraceSeconds: 30 }] });
+  await s.tick();
+  s.settings("drop");
+  const result = await s.tick();
+  assert.equal(result?.phase, "waiting_quota");
+  assert.equal(result?.checks.at(-1)?.accepted, false);
+  assert.equal(s.count("turn/steer"), 1);
+  assert.equal(s.count("turn/interrupt"), 1);
 });
 
 test("a model checkpoint waits for better quota and resumes the same step and thread", async t =>

@@ -47,7 +47,7 @@ for await (const line of createInterface({ input: process.stdin })) {
         send({ id, error: { code: -32000, message: "upstream HTTP 503" } });
         break;
       }
-      const rateLimits = windows(stickyLow && config.mode === "drop" ? 7 : config.short, config.weekly, config.shortResetSeconds);
+      const rateLimits = windows(stickyLow ? (config.mode === "drop" ? 7 : 18) : config.short, config.weekly, config.shortResetSeconds);
       quotaReads++;
       if ((config.mode === "poll-race" && active) || (config.mode === "dispatch-race" && quotaReads === 2)) {
         send({ method: "account/rateLimits/updated", params: { rateLimits: { limitId: "codex", primary: { usedPercent: 93 } } } });
@@ -102,13 +102,15 @@ for await (const line of createInterface({ input: process.stdin })) {
       reply({ turn: { id: turnId, status: "inProgress" } });
       if (config.mode === "poll-race") {
         setTimeout(() => { if (active) complete("failed"); }, 1000).unref();
-      } else if (config.mode === "drop" || config.mode === "hold") {
-        if (config.mode === "drop") {
+      } else if (["drop", "soft-drop", "hold"].includes(config.mode)) {
+        if (config.mode !== "hold") {
           stickyLow = true;
+          const usedPercent = config.mode === "drop" ? 93 : 82;
           for (let n = 0; n < 2; n++) {
-            send({ method: "account/rateLimits/updated", params: { rateLimits: { limitId: "codex", primary: { usedPercent: 93 } } } });
+            send({ method: "account/rateLimits/updated", params: { rateLimits: { limitId: "codex", primary: { usedPercent } } } });
           }
         }
+        if (config.mode === "soft-drop") setTimeout(() => { if (active?.id === turnId) complete("completed"); }, 550).unref();
       } else complete("completed");
       break;
     }

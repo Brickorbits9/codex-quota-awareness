@@ -6,7 +6,7 @@ import type { Turn } from "../.generated/v2/Turn.ts";
 import type { RateLimitSnapshot } from "../.generated/v2/RateLimitSnapshot.ts";
 import { AppServer, AppServerError } from "./app-server.ts";
 import type { AppServerOptions } from "./app-server.ts";
-import { budgetFor, chooseStep, recheckMs, reservePercent } from "./budget.ts";
+import { budgetFor, chooseStep, recheckMs, reservePercent, shouldCloseForQuota } from "./budget.ts";
 import type { Budget, Snapshot } from "./budget.ts";
 import { summarizeBucket, summarizeRateLimits } from "./quota.ts";
 import { artifactDigest, initWorktree, repository, snapshot, verify } from "./repository.ts";
@@ -380,6 +380,7 @@ export class Worker {
     const pollMs = this.options.pollMs ?? 10_000;
     const graceMs = this.options.graceMs ?? 20_000;
     let closing: Closure | undefined;
+    let shortSinceMs: number | undefined;
     let closedAt = 0;
     let turnId: string | undefined;
     let lastSnapshot = task.snapshot!;
@@ -420,12 +421,13 @@ export class Worker {
         const current = this.state.get(task.id)!;
         const now = this.now();
         const budget = budgetFor(lastSnapshot, task.plan, task.model, now);
+        const monotonicNow = performance.now();
+        if (budget.band === "short") shortSinceMs ??= monotonicNow;
         const trigger: Closure | undefined = current.control ? "control"
           : this.options.signal?.aborted ? "shutdown"
           : needsReview() || accountMismatch ? "review"
           : !canRunAt(task.plan, now) ? "hours"
-          : budget.band === "stop" || budget.band === "unknown" ||
-            (step.cost !== "low" && budget.band === "short") ? "quota"
+          : shouldCloseForQuota(budget, step, monotonicNow, shortSinceMs ?? monotonicNow) ? "quota"
           : Date.now() - startMs > 29 * 60_000 ? "shutdown" : undefined;
 
         if (trigger && !closing) {
