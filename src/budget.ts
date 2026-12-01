@@ -54,3 +54,14 @@ export function chooseStep(plan: TaskPlan, completed: readonly string[], budget:
     (budget.remaining ?? 0) >= costs[step.cost] + reservePercent)
     .sort((a, b) => b.priority - a.priority || costs[a.cost] - costs[b.cost])[0];
 }
+
+export function shouldCloseForQuota(
+  budget: Pick<Budget, "band">,
+  step: Pick<Step, "cost" | "shortQuotaGraceSeconds">,
+  nowMs: number,
+  shortSinceMs: number,
+): boolean {
+  if (budget.band === "stop" || budget.band === "unknown") return true;
+  if (budget.band !== "short" || step.cost === "low") return false;
+  return nowMs - shortSinceMs >= (step.shortQuotaGraceSeconds ?? 0) * 1000;
+}

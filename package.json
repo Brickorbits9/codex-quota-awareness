@@ -10,6 +10,7 @@
     "protocol": "node scripts/generate-protocol.mjs",
     "typecheck": "tsc --noEmit",
     "test": "node --test test/*.test.ts",
+    "evaluate:replay": "node scripts/evaluate-replay.mjs",
     "quota": "node src/cli.ts",
     "build": "tsc -p tsconfig.build.json"
   },

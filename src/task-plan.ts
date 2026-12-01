@@ -10,6 +10,7 @@ export type Step = {
   artifacts: string[];
   verify: string[][];
   safeBoundary: string;
+  shortQuotaGraceSeconds?: number;
 };
 export type TaskPlan = {
   goal: string;
@@ -87,6 +88,8 @@ export function parsePlan(input: unknown): TaskPlan {
       priority: integer(step.priority ?? 0, "priority", -1000, 1000),
       objective: string(step.objective, "objective"),
       safeBoundary: string(step.safeBoundary, "safeBoundary"),
+      shortQuotaGraceSeconds: step.shortQuotaGraceSeconds === undefined ? undefined
+        : integer(step.shortQuotaGraceSeconds, "shortQuotaGraceSeconds", 0, 30),
       dependsOn: list(step.dependsOn ?? [], "dependsOn", dep => string(dep, "dependsOn")),
     } satisfies Step;
   });
