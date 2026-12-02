@@ -99,7 +99,7 @@ test("an MCP stdio client discovers the workflow tools and refreshes the legacy 
   assert.doesNotMatch(calls, /thread\/start|turn\/start/);
 });
 
-test("work budget refreshes at each boundary and requests a checkpoint when either window reaches 8%", async t =>
+test("work budget caches healthy reads and requests a checkpoint on a forced fresh read", async t =>
 {
   const { cwd, env, update } = await makeFixture(t);
   const client = await connectStdio(t, cwd, env);
@@ -112,12 +112,14 @@ test("work budget refreshes at each boundary and requests a checkpoint when eith
   assert.ok(!("snapshot" in initial));
 
   await update(15, 81);
-  const reduced = await callTool(client, budgetTool, { effort: "low" });
+  const cached = await callTool(client, budgetTool, { effort: "medium" });
+  assert.equal(cached.remainingPercent, 45);
+  const reduced = await callTool(client, budgetTool, { effort: "low", force: true });
   assert.equal(reduced.status, "short");
   assert.equal(reduced.remainingPercent, 15);
 
   await update(45, 8);
-  const depleted = await callTool(client, budgetTool, { effort: "low" });
+  const depleted = await callTool(client, budgetTool, { effort: "low", force: true });
   assert.equal(depleted.status, "checkpoint");
   assert.equal(depleted.remainingPercent, 8);
   assert.ok(typeof depleted.recheckAt === "string");
@@ -171,16 +173,19 @@ test("the settings panel saves independent pause thresholds and disables automat
   assert.equal((await callTool(resumed, budgetTool, { effort: "low" })).status, "checkpoint");
 });
 
-test("an App Server outage returns an unavailable budget without invented quota", async t =>
+test("an App Server outage allows work to continue without invented quota", async t =>
 {
   const { cwd, env } = await makeFixture(t, "network");
   const client = await connectStdio(t, cwd, env, [cli]);
 
   const budget = await callTool(client, budgetTool, { effort: "high" });
-  assert.equal(budget.status, "unavailable");
+  assert.equal(budget.status, "continue");
   assert.equal(budget.remainingPercent, null);
   assert.ok(budget.reason);
-  assert.ok(budget.guidance);
+  assert.match(String(budget.guidance), /正常继续/);
+  const callsBefore = await readFile(join(cwd, "calls.jsonl"), "utf8").catch(() => "");
+  await callTool(client, budgetTool, { effort: "high" });
+  assert.equal(await readFile(join(cwd, "calls.jsonl"), "utf8").catch(() => ""), callsBefore);
 
   const result = await client.callTool({ name: quotaTool, arguments: {} });
   assert.equal(result.isError, true);
