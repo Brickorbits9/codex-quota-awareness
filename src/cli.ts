@@ -9,6 +9,7 @@ import { installAgent, uninstallAgent } from "./launch-agent.ts";
 import { inspectQuota, probeRestart } from "./probe.ts";
 import { notifyOnMac, renderReport, saveReport } from "./report.ts";
 import { repository, snapshot } from "./repository.ts";
+import { openSettingsPanel } from "./settings-panel.ts";
 import { State, stateDirectory } from "./state.ts";
 import type { Task } from "./state.ts";
 import { parsePlan } from "./task-plan.ts";
@@ -23,6 +24,7 @@ const usage = `用法
   quota-awareness install-agent [--print] [--notify]
   quota-awareness uninstall-agent
   quota-awareness limits|watch|probe [--cwd <目录>]
+  quota-awareness settings [--print] [--state-dir <路径>]
 
 调度命令可用 --state-dir <路径>。watch 可用 --seconds <1-300>，probe 可用 --model。`;
 
@@ -52,6 +54,7 @@ const allowed = {
   pause: ["state-dir"], resume: ["state-dir", "accept-changes"], cancel: ["state-dir"],
   "hook-context": ["state-dir"], tick: ["state-dir"], serve: ["state-dir"], "install-agent": ["state-dir", "print", "notify"], "uninstall-agent": [],
   limits: ["cwd"], watch: ["cwd", "seconds"], probe: ["cwd", "model"],
+  settings: ["state-dir", "print"],
 } as const;
 
 function printStatus(task: Task) {
@@ -144,6 +147,11 @@ async function main() {
   }
 
   const directory = stateDirectory(values["state-dir"]);
+  if (command === "settings")
+  {
+    await openSettingsPanel(directory, values.print ?? false);
+    return;
+  }
   if (command === "hook-context") {
     const output = await hookOutput(directory).catch(() => undefined);
     if (output) console.log(JSON.stringify(output));

@@ -11,6 +11,7 @@ import { budgetFor, chooseStep } from "../src/budget.ts";
 import { renderPlist } from "../src/launch-agent.ts";
 import { renderReport } from "../src/report.ts";
 import { repository } from "../src/repository.ts";
+import { patchQuotaSettings } from "../src/settings.ts";
 import { State } from "../src/state.ts";
 import type { Task } from "../src/state.ts";
 import { canRunAt, nextAllowedAt, parsePlan } from "../src/task-plan.ts";
@@ -108,6 +109,25 @@ test("25 to 7 percent triggers one steer, one interrupt and preserves both accep
   assert.equal(complete?.phase, "complete");
   assert.deepEqual(complete?.checks.map(check => [check.step, check.accepted]), [["one", true], ["two", false], ["two", true]]);
   assert.equal(new Set(s.calls().filter(call => call.method === "turn/start").map(call => call.thread)).size, 1);
+});
+
+test("the scheduler uses each configured cutoff and honors the pause switch", async t =>
+{
+  const s = setup(t);
+  patchQuotaSettings({ fiveHourPercent: 3, sevenDayPercent: 2 }, s.stateDir);
+  s.settings("normal", 7, 90);
+  assert.equal((await s.tick())?.phase, "ready");
+  s.settings("normal", 90, 2);
+  assert.match((await s.tick())?.reason ?? "", /达到暂停阈值/);
+  assert.equal(s.count("turn/start"), 1);
+  s.forward(35_000);
+  s.settings("normal", 3, 90);
+  assert.equal((await s.tick())?.phase, "waiting_quota");
+  assert.equal(s.count("turn/start"), 1);
+  patchQuotaSettings({ enabled: false }, s.stateDir);
+  s.forward(35_000);
+  assert.equal((await s.tick())?.phase, "complete");
+  assert.equal(s.count("turn/start"), 2);
 });
 
 test("a model checkpoint waits for better quota and resumes the same step and thread", async t =>
