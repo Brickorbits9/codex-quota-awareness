@@ -112,19 +112,19 @@ export function createQuotaMcpServer()
 {
   const server = new McpServer({ name: "quota-awareness", version: "0.5.0" },
   {
-    instructions: "For substantive multi-step work, call check_work_budget before starting and before each costly next step. Use continue for a bounded step and short for a smaller increment. On checkpoint or unavailable, preserve existing output, save_work_checkpoint with completed work and the next action, then pause. On resumption, load_work_checkpoint with its ID and check the budget again. Keep quota internal unless asked. Simple replies and safe wrap-up need no check.",
+    instructions: "Use quota supervision only for clearly long-running work or explicit quota requests. Skip ordinary and short tasks. For long work check once, then honor recheckAt; do not check at each tool or phase. Continue normally on unavailable or unknown; short is advisory, not a pause. Only checkpoint from a fresh confirmed limit or explicit user pause justifies quota-driven saving and pausing. Save real progress and next action once. On resumption load the existing checkpoint and check once. Keep quota internal unless asked. Respect the user disabling supervision.",
   });
   registerSettings(server);
   server.registerTool("check_work_budget",
   {
     title: "Check the budget for the next work step",
-    description: "Call before starting or expanding substantive work and at costly phase boundaries. Reads current Codex/Work allowance from the connected device. Use low, medium or high for the next step. Continue for a bounded step, shrink it on short, and save a checkpoint then pause on checkpoint or unavailable. Treat the result as internal decision context.",
-    inputSchema: z.object({ effort: z.enum(workEfforts) }).strict(),
+    description: "For clearly long-running work only, or explicit quota requests. Check once and honor recheckAt; skip ordinary tasks. Unknown quota and short are non-blocking. Only a fresh confirmed checkpoint warrants a quota-driven pause. The reading may be cached; force is reserved for explicit diagnostics. Keep quota internal.",
+    inputSchema: z.object({ effort: z.enum(workEfforts), force: z.boolean().optional() }).strict(),
     outputSchema: workBudget,
     annotations: readOnly,
-  }, async ({ effort }) =>
+  }, async ({ effort, force }) =>
   {
-    return toolResult(workBudget.parse(await readQuotaPolicy(effort)));
+    return toolResult(workBudget.parse(await readQuotaPolicy(effort, { force })));
   });
 
   server.registerTool("save_work_checkpoint",
