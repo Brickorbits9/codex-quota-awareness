@@ -84,6 +84,13 @@ test("an MCP stdio client discovers the workflow tools and refreshes the legacy 
   const { cwd, env, update } = await makeFixture(t);
   const client = await connectStdio(t, cwd, env);
 
+  const logo = await readFile(new URL("../plugins/quota-awareness/assets/logo.png", import.meta.url));
+  assert.deepEqual(client.getServerVersion()?.icons, [{
+    src: `data:image/png;base64,${logo.toString("base64")}`,
+    mimeType: "image/png",
+    sizes: ["512x512"],
+  }]);
+
   const { tools } = await client.listTools();
   assert.deepEqual(tools.map(item => item.name).sort(), toolNames);
   assert.equal(tools.find(item => item.name === budgetTool)?.annotations?.readOnlyHint, true);

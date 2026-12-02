@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { readFile } from "node:fs/promises";
 import { z } from "zod";
@@ -110,7 +111,12 @@ function registerSettings(server: McpServer)
 
 export function createQuotaMcpServer()
 {
-  const server = new McpServer({ name: "quota-awareness", version: "0.5.0" },
+  const logo = readFileSync(new URL(import.meta.resolve("#quota-awareness-logo")));
+  const server = new McpServer({
+    name: "quota-awareness",
+    version: "0.5.0",
+    icons: [{ src: `data:image/png;base64,${logo.toString("base64")}`, mimeType: "image/png", sizes: ["512x512"] }],
+  },
   {
     instructions: "For substantive multi-step work, call check_work_budget before starting and before each costly next step. Use continue for a bounded step and short for a smaller increment. On checkpoint or unavailable, preserve existing output, save_work_checkpoint with completed work and the next action, then pause. On resumption, load_work_checkpoint with its ID and check the budget again. Keep quota internal unless asked. Simple replies and safe wrap-up need no check.",
   });
