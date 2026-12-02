@@ -1,8 +1,10 @@
 import { readFileSync } from "node:fs";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { readFile } from "node:fs/promises";
 import { z } from "zod";
 import { inspectQuota } from "./probe.ts";
 import { readQuotaPolicy, workEfforts, workStatuses } from "./quota-policy.ts";
+import { patchQuotaSettings, quotaSettings, quotaSettingsPatch, readQuotaSettings } from "./settings.ts";
 import { checkpointReceipt, loadWorkCheckpoint, saveWorkCheckpoint, workCheckpoint, workCheckpointInput } from "./work-checkpoint.ts";
 
 const quotaWindow = z.object(
@@ -44,6 +46,8 @@ const workBudget = z.object(
 });
 
 const readOnly = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true };
+const settingsUri = "ui://quota-awareness/settings-v1.html";
+const settingsMimeType = "text/html;profile=mcp-app";
 
 function toolResult(structuredContent: Record<string, unknown>)
 {
@@ -58,17 +62,65 @@ function quotaError(message: string)
   return { content: [{ type: "text" as const, text: message }], isError: true };
 }
 
+function registerSettings(server: McpServer)
+{
+  const emptyInput = z.strictObject({});
+  const localRead = { ...readOnly, openWorldHint: false };
+  const appOnly = { ui: { visibility: ["app"] }, "openai/visibility": "private", "openai/widgetAccessible": true };
+  const read = () =>
+  {
+    try { return toolResult(readQuotaSettings()); }
+    catch { return quotaError("无法读取额度感知设置。"); }
+  };
+
+  server.registerResource("额度感知设置", settingsUri, { mimeType: settingsMimeType }, async () =>
+  ({
+    contents: [{ uri: settingsUri, mimeType: settingsMimeType,
+      text: await readFile(new URL(import.meta.resolve("#quota-settings-panel")), "utf8") }],
+  }));
+  server.registerTool("open_quota_settings",
+  {
+    title: "打开额度感知设置",
+    description: "当用户要查看或调整额度感知开关与五小时、七天暂停阈值时，打开交互设置面板。",
+    inputSchema: emptyInput,
+    outputSchema: quotaSettings,
+    annotations: localRead,
+    _meta: { ui: { resourceUri: settingsUri } },
+  }, read);
+  server.registerTool("read_quota_settings",
+  {
+    title: "读取面板设置",
+    inputSchema: emptyInput,
+    outputSchema: quotaSettings,
+    annotations: localRead,
+    _meta: appOnly,
+  }, read);
+  server.registerTool("update_quota_settings",
+  {
+    title: "保存面板设置",
+    inputSchema: quotaSettingsPatch,
+    outputSchema: quotaSettings,
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    _meta: appOnly,
+  }, input =>
+  {
+    try { return toolResult(patchQuotaSettings(input)); }
+    catch { return quotaError("无法保存额度感知设置。"); }
+  });
+}
+
 export function createQuotaMcpServer()
 {
   const logo = readFileSync(new URL(import.meta.resolve("#quota-awareness-logo")));
   const server = new McpServer({
     name: "quota-awareness",
-    version: "0.4.0",
+    version: "0.5.0",
     icons: [{ src: `data:image/png;base64,${logo.toString("base64")}`, mimeType: "image/png", sizes: ["512x512"] }],
   },
   {
     instructions: "For substantive multi-step work, call check_work_budget before starting and before each costly next step. Use continue for a bounded step and short for a smaller increment. On checkpoint or unavailable, preserve existing output, save_work_checkpoint with completed work and the next action, then pause. On resumption, load_work_checkpoint with its ID and check the budget again. Keep quota internal unless asked. Simple replies and safe wrap-up need no check.",
   });
+  registerSettings(server);
   server.registerTool("check_work_budget",
   {
     title: "Check the budget for the next work step",

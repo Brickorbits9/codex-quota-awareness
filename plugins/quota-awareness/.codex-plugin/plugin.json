@@ -1,6 +1,6 @@
 {
   "name": "quota-awareness",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "description": "在多阶段或耗时任务中自动检查 Work 与 Codex 共用额度，按预算选择下一步、保存检查点并接续工作。",
   "skills": "./skills/",
   "hooks": "./hooks/hooks.json",

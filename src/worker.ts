@@ -11,6 +11,7 @@ import type { Budget, Snapshot } from "./budget.ts";
 import { summarizeBucket, summarizeRateLimits } from "./quota.ts";
 import { artifactDigest, initWorktree, repository, snapshot, verify } from "./repository.ts";
 import type { Verification } from "./repository.ts";
+import { readQuotaSettings } from "./settings.ts";
 import type { Checkpoint, Closure, Phase, State, Task } from "./state.ts";
 import { canRunAt, nextAllowedAt } from "./task-plan.ts";
 import type { Step } from "./task-plan.ts";
@@ -278,7 +279,7 @@ export class Worker {
     try {
       const observed = await readQuota(server, task, this.now);
       const snapshot = updates.reduce((full, update) => mergeUpdate(update, full) ?? full, observed.snapshot);
-      const budget = budgetFor(snapshot, task.plan, model, this.now());
+      const budget = budgetFor(snapshot, task.plan, model, this.now(), readQuotaSettings(this.state.directory));
       return {
         budget,
         task: this.edit(task, current => {
@@ -365,10 +366,10 @@ export class Worker {
       attemptMarker(task.attempt!.id),
       `项目目标 ${task.plan.goal}`,
       `本回合只执行步骤 ${step.id}。 ${step.objective}`,
-      `额度预算 ${task.budget?.remaining ?? "未知"}%，档位 ${task.budget?.band}，预留 ${reservePercent}%。`,
+      task.budget?.automatic === false ? "" : `额度预算 ${task.budget?.remaining ?? "未知"}%，档位 ${task.budget?.band}。`,
       `交付 ${JSON.stringify(step.artifacts)}。验收 ${JSON.stringify(step.verify)}。回合结束后调度器独立运行验收。`,
       `收到收尾指令时停在此边界 ${step.safeBoundary}。`,
-      `如果判断剩余额度不足以安全完成并验收本步骤，停在安全边界，保留工作树中的已做改动，简述进度和接续点，再在最终回复最后一行单独输出 ${quotaCheckpointMarker(task.attempt!.id)} 并结束回合。仅在主动暂停时使用这行。`,
+      task.budget?.automatic === false ? "" : `如果判断剩余额度不足以安全完成并验收本步骤，停在安全边界，保留工作树中的已做改动，简述进度和接续点，再在最终回复最后一行单独输出 ${quotaCheckpointMarker(task.attempt!.id)} 并结束回合。仅在主动暂停时使用这行。`,
       handoff,
       "只改当前工作树内本步骤需要的文件，保留已有改动。只做本地文件工作。不要提交 Git、打开外部应用、发送消息、部署或调用外部服务。完成后简述产物、验证和下一步，并结束。",
     ].filter(Boolean).join("\n");
@@ -419,13 +420,13 @@ export class Worker {
         if (failure) throw failure;
         const current = this.state.get(task.id)!;
         const now = this.now();
-        const budget = budgetFor(lastSnapshot, task.plan, task.model, now);
+        const settings = readQuotaSettings(this.state.directory);
+        const budget = budgetFor(lastSnapshot, task.plan, task.model, now, settings);
         const trigger: Closure | undefined = current.control ? "control"
           : this.options.signal?.aborted ? "shutdown"
           : needsReview() || accountMismatch ? "review"
           : !canRunAt(task.plan, now) ? "hours"
-          : budget.band === "stop" || budget.band === "unknown" ||
-            (step.cost !== "low" && budget.band === "short") ? "quota"
+          : budget.band === "stop" || budget.band === "unknown" ? "quota"
           : Date.now() - startMs > 29 * 60_000 ? "shutdown" : undefined;
 
         if (trigger && !closing) {
@@ -455,7 +456,8 @@ export class Worker {
             if (closing) return;
             // A rolling update may arrive before the reply to an older full read.
             lastSnapshot = updatesDuringRead.reduce((snapshot, update) => mergeUpdate(update, snapshot) ?? snapshot, observed.snapshot);
-            this.edit(task, row => { row.snapshot = lastSnapshot; row.budget = budgetFor(lastSnapshot, task.plan, task.model, this.now()); });
+            const budget = budgetFor(lastSnapshot, task.plan, task.model, this.now(), readQuotaSettings(this.state.directory));
+            this.edit(task, row => { row.snapshot = lastSnapshot; row.budget = budget; });
           }).catch(error => {
             if (error instanceof AccountError) accountMismatch = true;
             else lastSnapshot = { ...lastSnapshot, ordinaryUsageAllowed: null };
@@ -477,7 +479,8 @@ export class Worker {
     let artifacts = (await Promise.all(step.artifacts.map(path => artifactDigest(task.worktree, path)))).filter(item => item !== null);
     let accepted = false;
     const quotaError = ["usageLimitExceeded", "rateLimitExceeded"].includes(String(turn.error?.codexErrorInfo));
-    const modelDeferred = !closure && turn.status === "completed" && requestedQuotaCheckpoint(turn, attempt.id);
+    const modelDeferred = !closure && task.budget?.automatic !== false && turn.status === "completed" &&
+      requestedQuotaCheckpoint(turn, attempt.id);
     let reason = closure ? closureReason(closure) : quotaError ? "服务端报告额度限制" : `回合状态 ${turn.status}`;
     if (modelDeferred)
     {

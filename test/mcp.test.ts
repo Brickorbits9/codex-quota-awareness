@@ -19,7 +19,9 @@ const quotaTool = "read_codex_quota";
 const budgetTool = "check_work_budget";
 const saveTool = "save_work_checkpoint";
 const loadTool = "load_work_checkpoint";
-const toolNames = [budgetTool, loadTool, quotaTool, saveTool].sort();
+const settingsTool = "open_quota_settings";
+const updateSettingsTool = "update_quota_settings";
+const toolNames = [budgetTool, loadTool, quotaTool, saveTool, settingsTool, updateSettingsTool, "read_quota_settings"].sort();
 
 async function makeFixture(t: TestContext, mode = "fixture")
 {
@@ -133,6 +135,47 @@ test("work budget refreshes at each boundary and requests a checkpoint when eith
   const calls = await readFile(join(cwd, "calls.jsonl"), "utf8");
   assert.equal(calls.match(/account\/rateLimits\/read/g)?.length, 3);
   assert.doesNotMatch(calls, /thread\/start|turn\/start/);
+});
+
+test("the settings panel saves independent pause thresholds and disables automatic quota checks", async t =>
+{
+  const { cwd, env, update } = await makeFixture(t);
+  const client = await connectStdio(t, cwd, env);
+  const { tools } = await client.listTools();
+  const descriptor = tools.find(tool => tool.name === settingsTool);
+  assert.equal(descriptor?.annotations?.readOnlyHint, true);
+  const uri = "ui://quota-awareness/settings-v1.html";
+  assert.deepEqual(descriptor?._meta?.ui, { resourceUri: uri });
+  assert.deepEqual(tools.find(tool => tool.name === updateSettingsTool)?._meta?.ui, { visibility: ["app"] });
+  const { contents: [panel] } = await client.readResource({ uri });
+  assert.equal(panel.mimeType, "text/html;profile=mcp-app");
+  assert.ok("text" in panel);
+  assert.match(panel.text, /暂停任务阈值/);
+  assert.deepEqual(await callTool(client, settingsTool), { enabled: true, fiveHourPercent: 8, sevenDayPercent: 8 });
+
+  await callTool(client, updateSettingsTool, { fiveHourPercent: 3, sevenDayPercent: 2 });
+  await update(4, 3);
+  assert.equal((await callTool(client, budgetTool, { effort: "low" })).status, "short");
+  for (const [fiveHour, sevenDay] of [[3, 70], [70, 2]])
+  {
+    await update(fiveHour, sevenDay);
+    const budget = await callTool(client, budgetTool, { effort: "low" });
+    assert.equal(budget.status, "checkpoint");
+    assert.match(String(budget.guidance), /汇报已完成事项.*检查点 ID/);
+  }
+  assert.equal((await client.callTool({ name: updateSettingsTool, arguments: { fiveHourPercent: 101 } })).isError, true);
+  await callTool(client, updateSettingsTool, { enabled: false });
+  const before = await readFile(join(cwd, "calls.jsonl"), "utf8");
+  const inactive = await callTool(client, budgetTool, { effort: "high" });
+  assert.equal(inactive.status, "continue");
+  assert.equal(inactive.remainingPercent, null);
+  assert.equal(await readFile(join(cwd, "calls.jsonl"), "utf8"), before);
+  await client.close();
+
+  const resumed = await connectStdio(t, cwd, env);
+  assert.deepEqual(await callTool(resumed, settingsTool), { enabled: false, fiveHourPercent: 3, sevenDayPercent: 2 });
+  await callTool(resumed, updateSettingsTool, { enabled: true });
+  assert.equal((await callTool(resumed, budgetTool, { effort: "low" })).status, "checkpoint");
 });
 
 test("an App Server outage returns an unavailable budget without invented quota", async t =>

@@ -1,0 +1,517 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>额度感知设置</title>
+<style>
+  :root
+  {
+    color-scheme: light;
+    font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif;
+    color: #202124;
+    background: #f7f7f8;
+    --accent: #0a84ff;
+    --accent-text: #0066c7;
+    --subtle: #62656c;
+    --line: #e9e9ed;
+    --motion: 180ms cubic-bezier(.2, .75, .28, 1);
+  }
+
+  * { box-sizing: border-box; }
+
+  body
+  {
+    min-width: 0;
+    margin: 0;
+  }
+
+  body[data-embedded] { background: #fff; }
+
+  main
+  {
+    max-width: 536px;
+    margin: auto;
+    padding: 40px 24px;
+  }
+
+  body[data-embedded] main { padding: 12px 2px; }
+
+  h1
+  {
+    margin: 0 0 18px;
+    font-size: 23px;
+    font-weight: 680;
+    letter-spacing: -.02em;
+  }
+
+  .panel
+  {
+    border: 1px solid var(--line);
+    border-radius: 20px;
+    background: #fff;
+    overflow: hidden;
+  }
+
+  .setting
+  {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 16px 20px;
+    font-size: 15px;
+    font-weight: 600;
+  }
+
+  .switch
+  {
+    position: relative;
+    flex: 0 0 54px;
+    height: 44px;
+    display: grid;
+    align-items: center;
+    cursor: pointer;
+  }
+
+  .switch input
+  {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    margin: 0;
+    opacity: 0;
+    cursor: inherit;
+  }
+
+  .switchTrack
+  {
+    display: block;
+    height: 30px;
+    border-radius: 99px;
+    background: #d9dbe0;
+    transition: background var(--motion);
+    pointer-events: none;
+  }
+
+  .switchTrack::after
+  {
+    content: "";
+    display: block;
+    width: 24px;
+    height: 24px;
+    margin: 3px;
+    border-radius: 50%;
+    background: #fff;
+    box-shadow: 0 1px 3px #2223;
+    transition: transform var(--motion);
+  }
+
+  .switch input:checked + .switchTrack { background: var(--accent); }
+  .switch input:checked + .switchTrack::after { transform: translateX(24px); }
+  .switch input:focus-visible + .switchTrack { outline: 2px solid var(--accent-text); outline-offset: 3px; }
+
+  fieldset
+  {
+    min-width: 0;
+    margin: 0;
+    padding: 0 20px 18px;
+    border: 0;
+  }
+
+  .thresholds
+  {
+    padding-top: 17px;
+    border-top: 1px solid var(--line);
+  }
+
+  fieldset:disabled .thresholds { opacity: .53; }
+
+  h2
+  {
+    margin: 0 0 5px;
+    font-size: 15px;
+    font-weight: 650;
+  }
+
+  .description
+  {
+    margin: 0 0 16px;
+    color: var(--subtle);
+    font-size: 13px;
+    line-height: 1.6;
+  }
+
+  .slider + .slider { margin-top: 8px; }
+
+  .sliderHeading
+  {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    font-size: 14px;
+    font-weight: 560;
+  }
+
+  output
+  {
+    color: var(--accent-text);
+    font-variant-numeric: tabular-nums;
+    font-weight: 650;
+  }
+
+  .range
+  {
+    position: relative;
+    height: 44px;
+    --percent: 0%;
+  }
+
+  .rail
+  {
+    position: absolute;
+    inset: 18px 12px;
+    border-radius: 99px;
+    background: #e7e8ec;
+    pointer-events: none;
+  }
+
+  .rail::before
+  {
+    content: "";
+    position: absolute;
+    inset: 0 auto 0 0;
+    width: var(--percent);
+    border-radius: inherit;
+    background: var(--accent);
+  }
+
+  input[type="range"]
+  {
+    appearance: none;
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    margin: 0;
+    border: 0;
+    border-radius: 10px;
+    background: transparent;
+    cursor: grab;
+  }
+
+  input[type="range"]:active { cursor: grabbing; }
+  input:disabled { cursor: default; }
+  input[type="range"]:focus-visible { outline: 2px solid var(--accent-text); outline-offset: 2px; }
+  input[type="range"]::-moz-range-track { background: transparent; }
+
+  input[type="range"]::-webkit-slider-thumb
+  {
+    appearance: none;
+    width: 24px;
+    height: 24px;
+    border: 1px solid #dadbe0;
+    border-radius: 50%;
+    background: #fff;
+    box-shadow: 0 2px 5px #20212422;
+    transition: transform var(--motion), box-shadow var(--motion);
+  }
+
+  input[type="range"]::-moz-range-thumb
+  {
+    width: 22px;
+    height: 22px;
+    border: 1px solid #dadbe0;
+    border-radius: 50%;
+    background: #fff;
+    box-shadow: 0 2px 5px #20212422;
+    transition: transform var(--motion), box-shadow var(--motion);
+  }
+
+  input[type="range"]:active::-webkit-slider-thumb { transform: scale(1.18); box-shadow: 0 3px 9px #20212430; }
+  input[type="range"]:active::-moz-range-thumb { transform: scale(1.18); box-shadow: 0 3px 9px #20212430; }
+
+  footer
+  {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-height: 32px;
+    color: var(--subtle);
+    font-size: 12px;
+  }
+
+  footer[data-error] { color: #a12622; }
+
+  button
+  {
+    padding: 4px 8px;
+    border: 0;
+    border-radius: 6px;
+    background: transparent;
+    color: var(--accent-text);
+    font: inherit;
+    font-weight: 650;
+    cursor: pointer;
+  }
+
+  @media (max-width: 360px)
+  {
+    main { padding: 24px 12px; }
+    .setting { padding-inline: 16px; }
+    fieldset { padding-inline: 16px; }
+  }
+
+  @media (prefers-reduced-motion: reduce)
+  {
+    :root { --motion: 0ms; }
+  }
+</style>
+<body>
+<main>
+  <h1>额度感知设置</h1>
+  <div class="panel">
+    <div class="setting">
+      <label for="enabled">启用额度感知</label>
+      <div class="switch">
+        <input id="enabled" type="checkbox" role="switch" disabled>
+        <span class="switchTrack" aria-hidden="true"></span>
+      </div>
+    </div>
+    <fieldset aria-labelledby="threshold-title" aria-describedby="threshold-description" disabled>
+      <div class="thresholds">
+        <h2 id="threshold-title">暂停任务阈值</h2>
+        <p class="description" id="threshold-description">任一窗口的剩余额度降至设定值时，保存进度、汇报工作情况并暂停。</p>
+        <div class="slider">
+          <div class="sliderHeading">
+            <label for="fiveHourPercent">五小时</label>
+            <output for="fiveHourPercent" aria-hidden="true">—</output>
+          </div>
+          <div class="range">
+            <div class="rail" aria-hidden="true"></div>
+            <input id="fiveHourPercent" type="range" min="0" max="100" step="1" value="0">
+          </div>
+        </div>
+        <div class="slider">
+          <div class="sliderHeading">
+            <label for="sevenDayPercent">七天</label>
+            <output for="sevenDayPercent" aria-hidden="true">—</output>
+          </div>
+          <div class="range">
+            <div class="rail" aria-hidden="true"></div>
+            <input id="sevenDayPercent" type="range" min="0" max="100" step="1" value="0">
+          </div>
+        </div>
+      </div>
+    </fieldset>
+  </div>
+  <footer>
+    <span role="status">正在读取设置…</span>
+    <button type="button" hidden>重试</button>
+  </footer>
+</main>
+<script type="module">
+  const embedded = window.parent !== window;
+  const enabled = document.querySelector('#enabled');
+  const fieldset = document.querySelector('fieldset');
+  const sliders = [...document.querySelectorAll('input[type="range"]')];
+  const status = document.querySelector('[role="status"]');
+  const retry = document.querySelector('footer button');
+  let pending = {};
+  let saving = false;
+  let starting = false;
+  let ready = false;
+  let bridge;
+
+  function setStatus(message, error = false)
+  {
+    status.textContent = message;
+    status.parentElement.toggleAttribute('data-error', error);
+    retry.hidden = !error;
+  }
+
+  function showRange(slider, showValue = true)
+  {
+    const percent = `${slider.value}%`;
+    slider.parentElement.style.setProperty('--percent', percent);
+    slider.setAttribute('aria-valuetext', percent);
+    slider.closest('.slider').querySelector('output').textContent = showValue ? percent : '—';
+  }
+
+  function showSettings(settings)
+  {
+    enabled.checked = settings.enabled;
+    enabled.disabled = false;
+    fieldset.disabled = !settings.enabled;
+    for (const slider of sliders)
+    {
+      slider.value = String(settings[slider.id]);
+      showRange(slider);
+    }
+  }
+
+  function embeddedTransport()
+  {
+    let requestId = 0;
+    let loaded;
+    const requests = new Map();
+    let receiveInitial;
+    const initial = new Promise(resolve => { receiveInitial = resolve; });
+
+    function notify(method, params)
+    {
+      window.parent.postMessage({ jsonrpc: '2.0', method, params }, '*');
+    }
+
+    function request(method, params)
+    {
+      return new Promise((resolve, reject) =>
+      {
+        const id = ++requestId;
+        const timeout = setTimeout(() =>
+        {
+          requests.delete(id);
+          reject(new Error('面板连接超时'));
+        }, 8000);
+        requests.set(id, { resolve, reject, timeout });
+        window.parent.postMessage({ jsonrpc: '2.0', id, method, params }, '*');
+      });
+    }
+
+    window.addEventListener('message', ({ source, data }) =>
+    {
+      if (source !== window.parent || data?.jsonrpc !== '2.0') return;
+      const entry = requests.get(data.id);
+      if (entry)
+      {
+        requests.delete(data.id);
+        clearTimeout(entry.timeout);
+        if (data.error) entry.reject(new Error('面板请求失败'));
+        else entry.resolve(data.result);
+      }
+      if (data.method === 'ui/notifications/tool-result') receiveInitial(data.params);
+    });
+
+    async function connect()
+    {
+      await request('ui/initialize', {
+        protocolVersion: '2026-01-26', appInfo: { name: 'quota-settings', version: '1.0.0' }, appCapabilities: {},
+      });
+      notify('ui/notifications/initialized', {});
+      const observer = new ResizeObserver(() =>
+      {
+        notify('ui/notifications/size-changed', { height: document.documentElement.scrollHeight });
+      });
+      observer.observe(document.body);
+    }
+
+    async function read()
+    {
+      loaded ??= connect().catch(error =>
+      {
+        loaded = undefined;
+        throw error;
+      });
+      await loaded;
+      const result = await Promise.race([initial, new Promise(resolve => setTimeout(resolve, 700))]);
+      if (!ready && result?.structuredContent) return result.structuredContent;
+      const response = await request('tools/call', { name: 'read_quota_settings', arguments: {} });
+      if (response?.isError || !response?.structuredContent) throw new Error('无法读取设置');
+      return response.structuredContent;
+    }
+
+    async function write(change)
+    {
+      const response = await request('tools/call', { name: 'update_quota_settings', arguments: change });
+      if (response?.isError || !response?.structuredContent) throw new Error('无法保存设置');
+    }
+
+    return { read, write };
+  }
+
+  async function localRequest(change)
+  {
+    const response = await fetch('/settings', {
+      method: change ? 'PATCH' : 'GET',
+      headers: { Authorization: `Bearer ${location.hash.slice(1)}`, 'Content-Type': 'application/json' },
+      body: change ? JSON.stringify(change) : undefined,
+      signal: AbortSignal.timeout(8000),
+      keepalive: Boolean(change),
+    });
+    if (!response.ok) throw new Error('设置请求失败');
+    return response.json();
+  }
+
+  async function start()
+  {
+    if (starting) return;
+    starting = true;
+    setStatus('正在读取设置…');
+    try
+    {
+      showSettings(await bridge.read());
+      ready = true;
+      setStatus('');
+    }
+    catch
+    {
+      setStatus('无法读取设置。', true);
+    }
+    finally
+    {
+      starting = false;
+    }
+  }
+
+  async function save()
+  {
+    if (saving || !Object.keys(pending).length) return;
+    saving = true;
+    setStatus('正在保存…');
+    try
+    {
+      while (Object.keys(pending).length)
+      {
+        const change = pending;
+        pending = {};
+        try { await bridge.write(change); }
+        catch (error)
+        {
+          pending = { ...change, ...pending };
+          throw error;
+        }
+      }
+      setStatus('已保存');
+    }
+    catch
+    {
+      setStatus('保存失败，改动尚未生效。', true);
+    }
+    finally
+    {
+      saving = false;
+    }
+  }
+
+  document.body.toggleAttribute('data-embedded', embedded);
+  bridge = embedded ? embeddedTransport() : { read: () => localRequest(), write: localRequest };
+  enabled.addEventListener('change', () =>
+  {
+    fieldset.disabled = !enabled.checked;
+    pending.enabled = enabled.checked;
+    void save();
+  });
+  for (const slider of sliders)
+  {
+    slider.addEventListener('input', () => showRange(slider));
+    slider.addEventListener('change', () =>
+    {
+      pending[slider.id] = Number(slider.value);
+      void save();
+    });
+  }
+  retry.addEventListener('click', () => void (ready ? save() : start()));
+  void start();
+</script>
+</body>
+</html>

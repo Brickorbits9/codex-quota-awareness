@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { readQuotaPolicy } from "./quota-policy.ts";
 import type { WorkStatus } from "./quota-policy.ts";
+import { readQuotaSettings } from "./settings.ts";
 import { State } from "./state.ts";
 import type { Task } from "./state.ts";
 
@@ -142,7 +143,8 @@ async function interactiveOutput(directory: string, cwd: string, sessionId: stri
   try
   {
     if (!initial && !previous) return undefined;
-    const policy = await readQuotaPolicy("low", { cwd, timeoutMs: quotaTimeoutMs });
+    const policy = await readQuotaPolicy("low", { cwd, timeoutMs: quotaTimeoutMs, directory });
+    if (!readQuotaSettings(directory).enabled) return undefined;
     const tracked = cache ? finishProbe(cache, session, turn, now, policy.status) : false;
     if (!initial && (!tracked || previous?.status === policy.status ||
         (policy.status === "continue" && previous?.status === null)))
@@ -175,6 +177,7 @@ export async function hookOutput(directory: string): Promise<unknown>
   {
     return undefined;
   }
+  if (!readQuotaSettings(directory).enabled) return undefined;
   const cwd = realpathSync(input.cwd);
   const active = managedTask(directory, cwd, input.session_id);
   if (active) return managedOutput(active, input);

@@ -1,9 +1,10 @@
 {
   "name": "codex-quota-awareness",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "private": true,
   "type": "module",
   "imports": {
+    "#quota-settings-panel": "./ui/settings.html",
     "#quota-awareness-logo": "./plugins/quota-awareness/assets/logo.png"
   },
   "engines": {
@@ -26,6 +27,7 @@
   },
   "files": [
     "dist/src",
+    "ui/settings.html",
     "plugins",
     "examples",
     ".agents/plugins/marketplace.json",
