@@ -3,6 +3,9 @@
   "version": "0.4.0",
   "private": true,
   "type": "module",
+  "imports": {
+    "#quota-awareness-logo": "./plugins/quota-awareness/assets/logo.png"
+  },
   "engines": {
     "node": ">=24"
   },

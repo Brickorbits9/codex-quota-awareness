@@ -6,6 +6,8 @@
   "hooks": "./hooks/hooks.json",
   "interface": {
     "displayName": "额度感知",
-    "shortDescription": "按实时额度安排工作和恢复断点"
+    "shortDescription": "按实时额度安排工作和恢复断点",
+    "logo": "./assets/logo.png",
+    "composerIcon": "./assets/logo.png"
   }
 }
