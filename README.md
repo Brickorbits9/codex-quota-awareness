@@ -1,10 +1,10 @@
 # 额度感知插件
 
-额度感知插件为 Codex 和 ChatGPT Work 的长任务读取实时用量。动手前判断能做多大一步，额度紧张时缩小步骤，达到暂停阈值时保存进度、汇报并停下。续做时读取检查点，核对现有产物和额度，再接上原任务。
+额度感知插件为 Codex 和 ChatGPT Work 的长任务读取实时用量。仅对明确的长任务低频监管；额度未知时继续，达到可信暂停阈值时才保存进度、汇报并停下。续做时读取检查点，核对现有产物和额度，再接上原任务。
 
 | 你想做什么 | 从哪里开始 |
 | --- | --- |
-| 让日常 Codex 会话自动检查额度 | [安装到 Codex](#安装到-codex)，并启用 Hooks |
+| 为 Codex 长任务启用额度监管 | [安装到 Codex](#安装到-codex)，并启用 Hooks |
 | 调整五小时、七天暂停阈值，或一键关闭 | 运行 `quota-awareness settings` |
 | 让 ChatGPT Work 读取本机额度并保存进度 | [接入 ChatGPT Work](#接入-chatgpt-work) |
 | 让本机 Git 项目在指定时段按步骤运行和恢复 | [使用本地调度器](#使用本地调度器) |
@@ -19,7 +19,7 @@ cd codex-quota-awareness
 node scripts/install.mjs
 ```
 
-脚本安装 `quota-awareness` 和 `quota-awareness-mcp`，并注册 MCP 和本地插件。重开 Codex，在设置的 **Hooks** 页面审核并信任额度感知的命令。之后交给 Codex 一项多步骤任务即可。开工前和执行中的 Hook 会把额度判断传给模型。闲聊和简短答疑照常进行。 [Codex Hooks](https://learn.chatgpt.com/docs/hooks)
+脚本安装 `quota-awareness` 和 `quota-awareness-mcp`，并注册 MCP 和本地插件。重开 Codex，在设置的 **Hooks** 页面审核并信任额度感知的命令。之后交给 Codex 一项多步骤任务即可。普通交互 Hook 不主动读取额度；明确的长任务由技能与 MCP 低频检查。 [Codex Hooks](https://learn.chatgpt.com/docs/hooks)
 
 - 默认安装在 `~/.local`。终端找不到命令时，可直接运行 `~/.local/bin/quota-awareness settings`，或把 `~/.local/bin` 加入 `PATH`。指定 `--prefix <绝对路径>` 时，使用对应的 `bin` 目录。
 - 安装脚本会从 `PATH` 查找 Codex，在 macOS 上也能找到 ChatGPT 桌面应用附带的 CLI。可用 `QUOTA_CODEX_BIN` 指定路径。
@@ -41,7 +41,7 @@ quota-awareness settings
 
 ## 任务暂停后怎么继续
 
-插件从已登录的 Codex 读取实时窗口。普通会话中，模型在开始多步工作或进入耗时阶段前使用 `check_work_budget`，根据结果完成一段工作、改做短步骤，或保存进度并暂停。额度读数一般只供内部判断，询问额度时才报告具体数字。 [额度数据来源](https://learn.chatgpt.com/docs/app-server)
+插件从已登录的 Codex 读取实时窗口。普通会话和短任务不检查。明确的长任务开始时检查一次，按 recheckAt 复查；读取失败或短步骤建议不触发暂停。额度读数一般只供内部判断，询问额度时才报告具体数字。 [额度数据来源](https://learn.chatgpt.com/docs/app-server)
 
 暂停汇报包含**已完成事项、验证结果、下一步和检查点 ID**。回到同一任务说「继续完成」，必要时附上 ID。模型会读回接续记录，核对工作区文件和最新额度。会话检查点包含进度、产物引用和下一步，实际产物保存在任务工作区。已交给本地调度器的任务另有 Git 检查点与报告。
 
@@ -72,7 +72,7 @@ quota-awareness settings
 3. 在 ChatGPT 的 **Plugins** 中添加自定义 MCP 服务。连接方式选 **Tunnel**，选择刚创建的隧道，再为 Work 会话启用插件。 [连接并测试插件](https://developers.openai.com/plugins/deploy/connect-chatgpt)
 4. 把下方规则加入 Work 项目指令，或将仓库里的额度感知技能和 MCP 连接打包为私有插件。 [额度感知技能](plugins/quota-awareness/skills/quota-awareness/SKILL.md) · [私有插件打包](https://developers.openai.com/plugins/build/plugins)
 
-> 多步任务开工前和进入新的耗时阶段前调用 `check_work_budget`。`continue` 时做一个可独立验收的步骤，`short` 时缩小为能随时收尾的动作。`checkpoint` 或 `unavailable` 时保留现有产物，按需调用 `save_work_checkpoint`，汇报进度和接续点后暂停。继续原任务前读取检查点并重新查额度。只有明确被问到额度时才报告用量数字。
+> 只对明确耗时的长任务或用户主动要求监管时调用 `check_work_budget`，开始时一次，之后遵守 `recheckAt`。普通任务不检查。`continue`、`short`、`unavailable` 均不强制暂停；仅可信 `checkpoint` 才保存实际进度并暂停。恢复原任务时读取检查点并检查一次。
 
 Work 由会话中的模型执行收尾和接续。本机后台按时唤醒和同一 Codex 线程续跑由下文的调度器处理。
 
@@ -114,7 +114,7 @@ Work 由会话中的模型执行收尾和接续。本机后台按时唤醒和同
 | 找不到命令或设置面板 | 确认运行的是升级后的 `quota-awareness`，并检查安装目录的 `bin` 是否在 `PATH` |
 | ChatGPT 里没有出现设置面板 | 刷新已连接的插件，核对 MCP Apps 支持。也可以在运行插件的电脑上执行 `quota-awareness settings` |
 | 额度显示未确认 | 用 `quota-awareness limits` 检查登录、工作区和实时额度窗口，用 `quota-awareness watch --seconds 30` 观察窗口变化。Work 还需确认中继在线 |
-| 实时余量高于暂停阈值，任务仍在等候 | 阈值上方也要留出足够额度执行下一步。余量较紧时模型建议做短步骤，调度器可能等待可派发的预算 |
+| 实时余量高于暂停阈值，任务仍在等候 | 交互任务在阈值上方继续；独立后台调度器仍可能等待可派发的预算 |
 | 暂停后查不到进度 | 使用原任务的检查点 ID，确认连接指向保存该记录的设备和状态目录。会话检查点在 `work-checkpoints/`，调度任务从 `status` 或 `reports/` 查看 |
 | 某个窗口达到阈值仍未暂停 | 确认开关已启用、改动显示已保存，且 MCP、Hooks 或调度器读取的是同一个状态目录 |
 
