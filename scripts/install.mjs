@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { accessSync, constants, mkdtempSync, rmSync } from "node:fs";
+import { accessSync, constants, cpSync, existsSync, mkdtempSync, readFileSync, renameSync, rmSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -13,18 +13,51 @@ function runNpm(args, options)
   return execFileSync("npm", args, { cwd: project, stdio: "inherit", ...options });
 }
 
+function refreshInstalledPlugin(packageDirectory, codexDirectory)
+{
+  const cache = join(codexDirectory, "plugins", "cache", "quota-awareness-local", "quota-awareness");
+  if (!existsSync(cache)) return;
+
+  const source = join(packageDirectory, "plugins", "quota-awareness");
+  const { version } = JSON.parse(readFileSync(join(source, ".codex-plugin", "plugin.json"), "utf8"));
+  if (typeof version !== "string" || !/^\d+\.\d+\.\d+(?:[-+][\w.+-]+)?$/.test(version))
+  {
+    throw new Error("插件版本无效。");
+  }
+
+  const destination = join(cache, version);
+  if (existsSync(destination)) return;
+
+  const staging = mkdtempSync(join(cache, ".quota-awareness-"));
+  try
+  {
+    const stagedPlugin = join(staging, "plugin");
+    cpSync(source, stagedPlugin, { recursive: true });
+    renameSync(stagedPlugin, destination);
+  }
+  catch (error)
+  {
+    if (!(["EEXIST", "ENOTEMPTY"].includes(error.code) && existsSync(destination))) throw error;
+  }
+  finally
+  {
+    rmSync(staging, { recursive: true, force: true });
+  }
+}
+
 function install()
 {
   const { values } = parseArgs({
     options: {
       prefix: { type: "string", default: join(homedir(), ".local") },
       "mcp-only": { type: "boolean" },
+      "preserve-disabled": { type: "boolean" },
       help: { type: "boolean" },
     },
   });
   if (values.help)
   {
-    console.log("用法 node scripts/install.mjs [--prefix <npm 安装路径>] [--mcp-only]");
+    console.log("用法 node scripts/install.mjs [--prefix <npm 安装路径>] [--mcp-only] [--preserve-disabled]");
     return;
   }
   if (process.platform === "win32")
@@ -38,6 +71,7 @@ function install()
 
   const runtime = resolveCodexRuntime();
   const prefix = resolve(values.prefix);
+  const packageDirectory = join(prefix, "lib", "node_modules", "codex-quota-awareness");
   const environment = { ...process.env, QUOTA_CODEX_BIN: runtime.binary };
   const packagingDirectory = mkdtempSync(join(tmpdir(), "quota-awareness-install-"));
   try
@@ -54,6 +88,16 @@ function install()
 
     const command = join(prefix, "bin", "quota-awareness-mcp");
     accessSync(command, constants.R_OK);
+    if (values["preserve-disabled"])
+    {
+      if (!values["mcp-only"])
+      {
+        refreshInstalledPlugin(packageDirectory, resolve(process.env.CODEX_HOME || join(homedir(), ".codex")));
+      }
+      console.log("已升级额度感知文件，Codex 插件和 MCP 开关沿用原配置。");
+      return;
+    }
+
     const codexEnvironment = ["--env", `QUOTA_CODEX_BIN=${runtime.binary}`];
     if (process.env.CODEX_HOME)
     {
@@ -66,8 +110,7 @@ function install()
     ], codexOptions);
     if (!values["mcp-only"])
     {
-      const marketplace = join(prefix, "lib", "node_modules", "codex-quota-awareness");
-      execFileSync(runtime.binary, ["plugin", "marketplace", "add", marketplace], codexOptions);
+      execFileSync(runtime.binary, ["plugin", "marketplace", "add", packageDirectory], codexOptions);
       execFileSync(runtime.binary, ["plugin", "add", "quota-awareness@quota-awareness-local"], codexOptions);
       console.log("请在 Codex 设置的 Hooks 中审核额度感知命令，启用自动额度信号。");
     }

@@ -22,19 +22,6 @@
           }
         ]
       }
-    ],
-    "PostToolUse": [
-      {
-        "matcher": "^(Bash|apply_patch)$",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "PATH=\"${PATH:-/usr/bin:/bin}:$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin\"; export PATH; if command -v quota-awareness >/dev/null 2>&1; then quota-awareness hook-context; fi",
-            "timeout": 8,
-            "async": true
-          }
-        ]
-      }
     ]
   }
 }

@@ -5,7 +5,7 @@ import { join } from "node:path";
 import type { Task } from "./state.ts";
 
 const labels = {
-  ready: "可执行", waiting_quota: "等待额度", waiting_hours: "等待允许时段",
+  ready: "可执行", waiting_quota: "等待额度", waiting_connection: "等待连接", waiting_hours: "等待允许时段",
   running: "执行中", closing: "收尾中", validating: "验收中", paused: "手动暂停",
   needs_review: "需要核对", complete: "完成", cancelled: "已取消",
 };
@@ -32,7 +32,8 @@ export function renderReport(task: Task): string {
     task.thread ? `- 线程 ${task.thread}` : "",
     task.attempt ? `- 待核对的回合 ${task.attempt.turnId ?? task.attempt.id}` : "",
     task.snapshot ? `- 额度快照 ${format.format(Date.parse(task.snapshot.observedAt))} · ${task.plan.timezone} · 最低余量 ${task.budget?.remaining ?? "未知"}${task.budget?.remaining != null ? "%" : ""}` : "",
-    task.phase === "waiting_quota" || task.phase === "waiting_hours" ? `- 下次检查 ${format.format(task.next)} · ${task.plan.timezone}` : "",
+    ["waiting_quota", "waiting_connection", "waiting_hours"].includes(task.phase)
+      ? `- 下次检查 ${format.format(task.next)} · ${task.plan.timezone}` : "",
     last ? `- 最近检查点 ${last.step} · ${last.reason} · ${last.ref}` : "",
     last?.state.files.length ? `- 改动 ${last.state.files.map(path => JSON.stringify(path)).join("、")}` : "",
     task.unverified?.files.length ? `- 待核对的工作树路径 ${task.unverified.files.map(path => JSON.stringify(path)).join("、")}` : "",

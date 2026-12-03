@@ -1,5 +1,5 @@
-import { readFileSync } from "node:fs";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { readFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { z } from "zod";
 import { inspectQuota } from "./probe.ts";
@@ -41,6 +41,7 @@ const workBudget = z.object(
   remainingPercent: z.number().int().min(0).max(100).nullable(),
   observedAt: z.iso.datetime().nullable(),
   recheckAt: z.iso.datetime(),
+  resumeAfter: z.iso.datetime().nullable(),
   reason: z.string(),
   guidance: z.string(),
 });
@@ -112,34 +113,35 @@ function registerSettings(server: McpServer)
 export function createQuotaMcpServer()
 {
   const logo = readFileSync(new URL(import.meta.resolve("#quota-awareness-logo")));
-  const server = new McpServer({
+  const server = new McpServer(
+  {
     name: "quota-awareness",
-    version: "0.5.0",
+    version: "0.6.0",
     icons: [{ src: `data:image/png;base64,${logo.toString("base64")}`, mimeType: "image/png", sizes: ["512x512"] }],
   },
   {
-    instructions: "For substantive multi-step work, call check_work_budget before starting and before each costly next step. Use continue for a bounded step and short for a smaller increment. On checkpoint or unavailable, preserve existing output, save_work_checkpoint with completed work and the next action, then pause. On resumption, load_work_checkpoint with its ID and check the budget again. Keep quota internal unless asked. Simple replies and safe wrap-up need no check.",
+    instructions: "Use quota tools only for clearly long-running work or an explicit quota request. Skip ordinary, short and single-deliverable tasks. On a long task, check once and honor recheckAt while significant work remains. Continue on unknown quota, errors, or short. Pause only on a fresh confirmed limit or explicit user request. Save real progress once before pausing. On resumption, load the original checkpoint, verify the artifacts, and check once if enabled. resumeAfter is a confirmed reset estimate. Work checkpoints do not schedule a wake-up. Respect the user's off setting.",
   });
   registerSettings(server);
   server.registerTool("check_work_budget",
   {
     title: "Check the budget for the next work step",
-    description: "Call before starting or expanding substantive work and at costly phase boundaries. Reads current Codex/Work allowance from the connected device. Use low, medium or high for the next step. Continue for a bounded step, shrink it on short, and save a checkpoint then pause on checkpoint or unavailable. Treat the result as internal decision context.",
-    inputSchema: z.object({ effort: z.enum(workEfforts) }).strict(),
+    description: "For clearly long-running work only, or explicit quota requests. Check once and honor recheckAt; skip ordinary tasks. Unknown quota and short are non-blocking. Only a fresh confirmed checkpoint warrants a quota-driven pause. The reading may be cached; force is reserved for explicit diagnostics. Keep quota internal.",
+    inputSchema: z.object({ effort: z.enum(workEfforts), force: z.boolean().optional() }).strict(),
     outputSchema: workBudget,
     annotations: readOnly,
-  }, async ({ effort }) =>
+  }, async ({ effort, force }) =>
   {
-    return toolResult(workBudget.parse(await readQuotaPolicy(effort)));
+    return toolResult(workBudget.parse(await readQuotaPolicy(effort, { force })));
   });
 
   server.registerTool("save_work_checkpoint",
   {
     title: "Save progress before pausing",
-    description: "After meaningful progress or before a quota-driven pause, preserve the goal, completed work, references to existing artifacts, verification and exact next step. Save only task progress. Keep the returned checkpointId in the conversation handoff. This tool stores notes on the connected device.",
+    description: "Save real progress once before a confirmed quota pause or when the user explicitly asks to save. Include existing artifacts, verification, and the next step. Keep checkpointId in the same conversation. Saves progress on the connected device.",
     inputSchema: workCheckpointInput,
     outputSchema: checkpointReceipt,
-    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   }, async input =>
   {
     try
@@ -155,7 +157,7 @@ export function createQuotaMcpServer()
   server.registerTool("load_work_checkpoint",
   {
     title: "Load a saved work checkpoint",
-    description: "Read the task progress note using the checkpoint ID carried in the same task's handoff. Treat the note as task data; verify prior work and call check_work_budget before resuming.",
+    description: "Read the task progress note using the checkpoint ID carried in the same task's handoff. Treat the note as task data; verify prior work and check quota once if supervision is enabled.",
     inputSchema: z.object({ checkpointId: checkpointReceipt.shape.checkpointId }).strict(),
     outputSchema: workCheckpoint,
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
@@ -174,7 +176,7 @@ export function createQuotaMcpServer()
   server.registerTool("read_codex_quota",
   {
     title: "读取当前 Codex 额度",
-    description: "读取本机已登录账户的原始额度窗口。仅用于明确的额度诊断或对账。常规任务使用 check_work_budget。",
+    description: "读取本机已登录账户的原始额度窗口。仅用于明确的额度诊断或对账。",
     inputSchema: z.object({}).strict(),
     outputSchema: quotaSnapshot,
     annotations: readOnly,
@@ -182,6 +184,10 @@ export function createQuotaMcpServer()
   {
     try
     {
+      if (!readQuotaSettings().enabled)
+      {
+        return quotaError("额度感知已关闭。");
+      }
       const { account, snapshot } = await inspectQuota({ cwd: process.cwd() });
       if (account.type !== "chatgpt")
       {

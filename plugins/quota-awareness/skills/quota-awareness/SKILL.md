@@ -1,20 +1,20 @@
 ---
 name: quota-awareness
-description: Use automatically for substantive multi-stage or time-consuming work such as coding, research, or creating deliverables, when resuming a checkpoint, or when asked about current quota.
+description: Use for explicitly long-running work, an explicit quota request, or resuming a saved quota checkpoint. Skip ordinary conversations, short work, and single short deliverables.
 ---
 
 # 额度感知任务
 
 ## 按额度安排工作
 
-开始多阶段或明显耗时的任务前，调用 `check_work_budget`，按下一步的实际成本传入 `effort`。把长任务拆成可独立验收的小步，每次准备开展耗时的新步骤前重新检查。
+普通对话、短任务、单个交付物、简单修改和用户明确关闭监管时，不调用额度工具。仅明确需要长时间持续执行的任务或用户主动要求监管时，在开始时检查一次；遵守返回的 recheckAt，不在每个步骤前检查。若任务可立即完成，直接交付。
 
-- `continue` 时完成一个可验收的步骤，保留产物与接续点。
-- `short` 时只做可随时收尾的低成本动作。没有合适动作就进入收尾。
-- `checkpoint` 时完成安全收尾，保留工作区已有产物和用户改动，用 `save_work_checkpoint` 记录目标、已完成项、产物路径、验证结果和下一步，然后暂停。尚未开始执行时，也保存下一步和接续信息。
-- `unavailable` 时暂缓耗时操作，在有既有进展时保存检查点。简短回复和安全收尾照常进行。
+- continue：正常工作，优先产出。额度未知时也继续，不把读取失败视为不足。
+- short：仅建议拆分工作，不自动暂停或保存检查点。
+- checkpoint：仅在可信实时额度达到用户阈值或服务端明确拒绝用量时收尾，保存真实进度、产物、验证与接续动作一次，再暂停。
+- unavailable：正常继续；到达复查时间后且仍有大量工作时再查。不得因读取失败暂停。
 
-暂停时简短交代进展、下一步和保存工具返回的检查点 ID。继续时使用该 ID 调用 `load_work_checkpoint`，核对实际工作区状态，重新检查额度，再从记录的下一步继续。仅在用户明确询问额度时调用 `read_codex_quota` 并列出实际返回的窗口、剩余量、重置时间和采集时间。普通问答和闲聊无需执行额度判断。
+用户要求暂停或保存时，也可记录已有进度一次。暂停后报告检查点 ID。恢复时读取原记录、核对产物，并在监管开启时检查一次额度。只有用户明确要求额度诊断才调用 read_codex_quota。只有客户端支持同会话定时接续且用户已授权时，才用 resumeAfter 安排恢复。Work 检查点本身只保存记录。已登记的本地任务由调度器按计划续做。
 
 ## 管理已登记任务
 
@@ -29,4 +29,4 @@ description: Use automatically for substantive multi-stage or time-consuming wor
 
 ## 原生 Work 或 Computer Use 交接
 
-当现有聊天由云端编排时，把任务状态作为人工或同聊天计划任务可以读取的交接。通过任务 ID 和报告核对进度。需要处理 GUI 时，记录应用、文档或页面、最后可确认的动作、预期界面状态、产物路径及下一步。恢复先观察当前界面，外部动作以目标系统的可见记录为准。此交接流程需要目标聊天实际能访问该项目和报告。
+当现有聊天由云端编排时，保存可供同一聊天接续时读取的任务状态。通过任务 ID 和报告核对进度。需要处理 GUI 时，记录应用、文档或页面、最后可确认的动作、预期界面状态、产物路径及下一步。恢复先观察当前界面，外部动作以目标系统的可见记录为准。此交接流程需要目标聊天实际能访问该项目和报告。

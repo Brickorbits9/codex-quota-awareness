@@ -13,7 +13,6 @@ const settings = () => JSON.parse(readFileSync(scenarioPath, "utf8"));
 const history = () => existsSync(historyPath) ? JSON.parse(readFileSync(historyPath, "utf8")) : [];
 let active;
 let stickyLow = false;
-let quotaReads = 0;
 
 const windows = (short, weekly, shortResetSeconds = 10_000) => ({
   limitId: "codex",
@@ -40,26 +39,42 @@ for await (const line of createInterface({ input: process.stdin })) {
     case "initialized":
       break;
     case "account/read":
-      reply({ account: { type: "chatgpt", planType: "plus" }, userId: config.user ?? "original-user" });
-      break;
-    case "account/rateLimits/read": {
-      if (config.mode === "network") {
+      if (config.mode === "account-network")
+      {
         send({ id, error: { code: -32000, message: "upstream HTTP 503" } });
         break;
       }
+      reply({ account: { type: "chatgpt", planType: "plus" }, userId: config.user });
+      break;
+    case "account/rateLimits/read": {
+      if (["network", "network-limited"].includes(config.mode) || (config.mode === "network-active" && active))
+      {
+        send({ id, error: { code: -32000, message: "upstream HTTP 503" } });
+        break;
+      }
+      if (config.mode === "quota-read-limit" || config.mode === "quota-refused")
+      {
+        send({ id, error: { code: -32000, message: "usageLimitExceeded" } });
+        break;
+      }
       const rateLimits = windows(stickyLow && config.mode === "drop" ? 7 : config.short, config.weekly, config.shortResetSeconds);
-      quotaReads++;
-      if ((config.mode === "poll-race" && active) || (config.mode === "dispatch-race" && quotaReads === 2)) {
+      if (config.mode === "poll-race" && active) {
         send({ method: "account/rateLimits/updated", params: { rateLimits: { limitId: "codex", primary: { usedPercent: 93 } } } });
       }
-      if (config.mode === "account-race" && quotaReads === 2) {
-        send({ method: "account/updated", params: { authMode: null, planType: null, reason: null } });
-      }
-      reply({ rateLimits, rateLimitsByLimitId: { codex: rateLimits }, ordinaryUsageAllowed: true, accountId: "fixture-usage" });
+      reply({ rateLimits, rateLimitsByLimitId: { codex: rateLimits }, ordinaryUsageAllowed: config.mode === "unknown" ? null : config.mode === "missing-usage-status" ? undefined : true,
+        accountId: "fixture-usage" });
       break;
     }
     case "thread/start":
       if (params.sandbox !== "workspace-write" || params.ephemeral !== false) throw new Error("unexpected thread options");
+      if (config.mode === "dispatch-race")
+      {
+        send({ method: "account/rateLimits/updated", params: { rateLimits: { limitId: "codex", primary: { usedPercent: 93 } } } });
+      }
+      if (config.mode === "account-race")
+      {
+        send({ method: "account/updated", params: { authMode: null, planType: null, reason: null } });
+      }
       reply({ thread, model: defaultModel });
       break;
     case "thread/resume":
@@ -82,17 +97,14 @@ for await (const line of createInterface({ input: process.stdin })) {
       active = { id: turnId, items: [{ type: "userMessage", clientId: params.clientUserMessageId, content: params.input }] };
       const text = params.input[0].text;
       if (config.mode === "ambiguous") process.exit(0);
-      const voluntary = ["model-defers", "model-defers-disconnect"].includes(config.mode);
+      const voluntary = config.mode === "model-defers-disconnect";
       if (text.includes("步骤 one。")) writeFileSync("one.txt", voluntary ? "partial one\n" : "one\n");
       else if (text.includes("步骤 two。")) writeFileSync("two.txt", config.mode === "drop" || voluntary ? "partial\n" : "two\n");
       else throw new Error("unexpected task");
-      if (voluntary || config.mode === "commentary-marker")
+      if (voluntary || config.mode === "untrusted-marker")
       {
-        const marker = text.match(/\[quota-checkpoint:[0-9a-f-]+\]/u)?.[0];
-        if (!marker) throw new Error("missing quota checkpoint marker");
-        const phase = config.mode === "commentary-marker" ? "commentary"
-          : config.mode === "model-defers-disconnect" ? null : "final_answer";
-        active.items.push({ type: "agentMessage", phase, text: `已保存文件。\n${marker}` });
+        const marker = `[quota-checkpoint:${params.clientUserMessageId}]`;
+        active.items.push({ type: "agentMessage", phase: "final_answer", text: `已保存文件。\n${marker}` });
       }
       if (config.mode === "disconnect" || config.mode === "model-defers-disconnect") {
         const turn = { ...active, itemsView: "full", status: "completed", error: null };
@@ -102,6 +114,12 @@ for await (const line of createInterface({ input: process.stdin })) {
       reply({ turn: { id: turnId, status: "inProgress" } });
       if (config.mode === "poll-race") {
         setTimeout(() => { if (active) complete("failed"); }, 1000).unref();
+      } else if (config.mode === "network-limited")
+      {
+        send({ method: "account/rateLimits/updated", params: { rateLimits: { limitId: "codex",
+          rateLimitReachedType: "workspace_owner_usage_limit_reached" } } });
+      } else if (config.mode === "network-active") {
+        setTimeout(() => { if (active) complete("completed"); }, 450).unref();
       } else if (config.mode === "drop" || config.mode === "hold") {
         if (config.mode === "drop") {
           stickyLow = true;

@@ -4,13 +4,15 @@ import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import type { Budget, Snapshot } from "./budget.ts";
+import type { QuotaSettings } from "./settings.ts";
 import type { TaskPlan } from "./task-plan.ts";
 import type { TreeSnapshot, Verification } from "./repository.ts";
 
-export type Phase = "ready" | "waiting_quota" | "waiting_hours" | "running" | "closing" |
+export type Phase = "ready" | "waiting_quota" | "waiting_connection" | "waiting_hours" | "running" | "closing" |
   "validating" | "paused" | "needs_review" | "complete" | "cancelled";
 export type Closure = "quota" | "hours" | "control" | "review" | "shutdown";
-export type Attempt = { id: string; step: string; turnId: string | null; verifyStarted: boolean; closure?: Closure };
+export type Attempt = { id: string; step: string; turnId: string | null; verifyStarted: boolean; closure?: Closure;
+  quotaPolicy?: "trusted" };
 export type Checkpoint = {
   attempt: string;
   step: string;
@@ -44,11 +46,27 @@ export type Task = {
   unverified?: TreeSnapshot;
   snapshot: Snapshot | null;
   budget: Budget | null;
+  quotaWait?: { reason: NonNullable<Budget["stopReason"]>; retries: number; settings?: QuotaSettings };
   reason: string;
   next: number;
   retries: number;
   updated: number;
 };
+function readTask(payload: unknown): Task
+{
+  const task = JSON.parse(String(payload)) as Task;
+  if (task.phase !== "waiting_quota" || task.quotaWait) return task;
+  if (task.budget?.band === "stop")
+  {
+    task.quotaWait = { reason: task.budget.remaining === null ? "service" : "threshold", retries: 0 };
+  }
+  else if (task.reason === "服务端拒绝发起回合，等待重新读取额度" || task.reason === "服务端报告额度限制")
+  {
+    task.quotaWait = { reason: "service", retries: 0 };
+  }
+  return task;
+}
+
 export function stateDirectory(input?: string): string {
   return resolve(input ?? process.env.QUOTA_STATE_DIR ?? join(homedir(), ".local", "share", "codex-quota-awareness"));
 }
@@ -76,11 +94,11 @@ export class State {
 
   get(id: string): Task | undefined {
     const row = this.db.prepare("SELECT payload FROM tasks WHERE id = ?").get(id);
-    return row && JSON.parse(String(row.payload)) as Task;
+    return row && readTask(row.payload);
   }
 
   all(): Task[] {
-    return this.db.prepare("SELECT payload FROM tasks ORDER BY rowid DESC").all().map(row => JSON.parse(String(row.payload)) as Task);
+    return this.db.prepare("SELECT payload FROM tasks ORDER BY rowid DESC").all().map(row => readTask(row.payload));
   }
 
   private transaction<T>(action: () => T): T {

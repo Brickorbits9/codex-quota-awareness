@@ -1,7 +1,7 @@
 {
   "name": "quota-awareness",
-  "version": "0.5.0",
-  "description": "在多阶段或耗时任务中自动检查 Work 与 Codex 共用额度，按预算选择下一步、保存检查点并接续工作。",
+  "version": "0.6.0",
+  "description": "为明确的长任务低频读取 Codex 额度，在可信限额触发时保存进度，并支持已登记本地任务定时恢复。",
   "skills": "./skills/",
   "hooks": "./hooks/hooks.json",
   "interface": {

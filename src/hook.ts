@@ -1,10 +1,5 @@
-import { createHash } from "node:crypto";
-import { lstatSync, mkdirSync, realpathSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { DatabaseSync } from "node:sqlite";
-import { readQuotaPolicy } from "./quota-policy.ts";
-import type { WorkStatus } from "./quota-policy.ts";
+import { realpathSync } from "node:fs";
+import { join, relative, sep } from "node:path";
 import { readQuotaSettings } from "./settings.ts";
 import { State } from "./state.ts";
 import type { Task } from "./state.ts";
@@ -17,18 +12,18 @@ type HookInput = {
   tool_input?: { command?: unknown; cmd?: unknown };
 };
 
-const refreshIntervalMs = 45_000;
-const quotaTimeoutMs = 4500;
-const cacheLifetimeMs = 24 * 60 * 60 * 1000;
-
 function managedTask(directory: string, cwd: string, sessionId: string): Task | undefined
 {
   if (!State.exists(directory)) return undefined;
+  const id = relative(join(realpathSync(directory), "worktrees"), cwd);
+  if (!id || id === ".." || id.includes(sep)) return undefined;
   const state = new State(directory, true);
   try
   {
-    return state.all().find(task => task.thread === sessionId && task.worktree === cwd &&
-      (task.phase === "running" || task.phase === "closing"));
+    const task = state.get(id);
+    if (task?.thread === sessionId && task.worktree === cwd &&
+        (task.phase === "running" || task.phase === "closing")) return task;
+    return undefined;
   }
   finally
   {
@@ -36,7 +31,7 @@ function managedTask(directory: string, cwd: string, sessionId: string): Task | 
   }
 }
 
-function additionalContext(hookEventName: "UserPromptSubmit" | "PostToolUse", text: string)
+function additionalContext(hookEventName: "UserPromptSubmit", text: string)
 {
   return { hookSpecificOutput: { hookEventName, additionalContext: text } };
 }
@@ -60,107 +55,6 @@ function managedOutput(active: Task, input: HookInput)
   return undefined;
 }
 
-function openProbeCache()
-{
-  const uid = process.getuid?.();
-  const path = join(tmpdir(), `codex-quota-awareness-hooks-${uid ?? "local"}`);
-  mkdirSync(path, { recursive: true, mode: 0o700 });
-  const info = lstatSync(path);
-  if (!info.isDirectory() || (uid !== undefined && info.uid !== uid) || (info.mode & 0o077) !== 0)
-  {
-    throw new Error("无法安全记录 Hook 额度刷新状态。");
-  }
-  const cache = new DatabaseSync(join(path, "observations.sqlite"), { timeout: 350 });
-  try
-  {
-    cache.exec("CREATE TABLE IF NOT EXISTS observations (session TEXT PRIMARY KEY, turn TEXT NOT NULL, checked INTEGER NOT NULL, status TEXT)");
-    return cache;
-  }
-  catch (error)
-  {
-    cache.close();
-    throw error;
-  }
-}
-
-function reserveProbe(cache: DatabaseSync, session: string, turn: string, now: number, initial: boolean)
-{
-  if (initial)
-  {
-    cache.prepare("DELETE FROM observations WHERE checked <= ?").run(now - cacheLifetimeMs);
-    cache.prepare(`
-      INSERT INTO observations (session, turn, checked, status) VALUES (?, ?, ?, NULL)
-      ON CONFLICT(session) DO UPDATE SET turn = excluded.turn, checked = excluded.checked, status = NULL
-    `).run(session, turn, now);
-    return { status: null };
-  }
-  return cache.prepare(`
-    UPDATE observations SET checked = ? WHERE session = ? AND turn = ? AND checked <= ?
-    RETURNING status
-  `).get(now, session, turn, now - refreshIntervalMs) as { status: WorkStatus | null } | undefined;
-}
-
-function finishProbe(cache: DatabaseSync, session: string, turn: string, now: number, status: WorkStatus)
-{
-  try
-  {
-    const result = cache.prepare("UPDATE observations SET status = ? WHERE session = ? AND turn = ? AND checked = ?")
-      .run(status, session, turn, now);
-    return result.changes === 1;
-  }
-  catch
-  {
-    return false;
-  }
-}
-
-const scopeGuidance = [
-  "对多阶段或明显耗时的任务应用这条策略，包括开发、调试、测试、调研和制作交付物。闲聊和简短答疑照常进行。除非用户主动询问，额度读数只用于内部判断。",
-  "确认是这类任务后，在开始前和每项明显耗时的操作前调用 check_work_budget，按实际开销选择 effort。恢复已暂停的工作时，按交接中的 ID 调用 load_work_checkpoint，并核对现有产物和最新额度。",
-  "策略为 checkpoint 时不启动新步骤，即使尚未修改文件也要保存检查点。策略为 unavailable 时暂缓耗时操作，并在已有进展时保存检查点。保留原有工作和用户改动，用 save_work_checkpoint 记录目标、已完成项、产物、验证结果和下一步。交接只说明当前进展、下一步和返回的检查点 ID。",
-].join(" ");
-
-async function interactiveOutput(directory: string, cwd: string, sessionId: string, input: HookInput)
-{
-  const event = input.hook_event_name;
-  if (event !== "UserPromptSubmit" && event !== "PostToolUse") return undefined;
-  const initial = event === "UserPromptSubmit";
-  const turn = typeof input.turn_id === "string" ? input.turn_id : "";
-  const session = createHash("sha256").update(JSON.stringify([directory, cwd, sessionId])).digest("hex");
-  const now = Date.now();
-  let cache: DatabaseSync | undefined;
-  let previous: { status: WorkStatus | null } | undefined;
-  try
-  {
-    cache = openProbeCache();
-    previous = reserveProbe(cache, session, turn, now, initial);
-  }
-  catch
-  {
-    cache?.close();
-    cache = undefined;
-  }
-  try
-  {
-    if (!initial && !previous) return undefined;
-    const policy = await readQuotaPolicy("low", { cwd, timeoutMs: quotaTimeoutMs, directory });
-    if (!readQuotaSettings(directory).enabled) return undefined;
-    const tracked = cache ? finishProbe(cache, session, turn, now, policy.status) : false;
-    if (!initial && (!tracked || previous?.status === policy.status ||
-        (policy.status === "continue" && previous?.status === null)))
-    {
-      return undefined;
-    }
-    const remaining = policy.remainingPercent === null ? "未确认" : `${policy.remainingPercent}%`;
-    return additionalContext(event,
-      `${scopeGuidance} 当前额度策略 ${policy.status}，剩余 ${remaining}，观察时间 ${policy.observedAt ?? "未确认"}。 ${policy.guidance}`);
-  }
-  finally
-  {
-    cache?.close();
-  }
-}
-
 export async function hookOutput(directory: string): Promise<unknown>
 {
   const chunks: Buffer[] = [];
@@ -177,9 +71,8 @@ export async function hookOutput(directory: string): Promise<unknown>
   {
     return undefined;
   }
-  if (!readQuotaSettings(directory).enabled) return undefined;
+  if (input.hook_event_name !== "UserPromptSubmit" && input.hook_event_name !== "PreToolUse") return undefined;
   const cwd = realpathSync(input.cwd);
   const active = managedTask(directory, cwd, input.session_id);
-  if (active) return managedOutput(active, input);
-  return interactiveOutput(directory, cwd, input.session_id, input);
+  return active && readQuotaSettings(directory).enabled ? managedOutput(active, input) : undefined;
 }

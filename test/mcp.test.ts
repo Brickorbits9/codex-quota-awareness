@@ -11,6 +11,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+import { evaluateQuotaPolicy, readQuotaPolicy } from "../src/quota-policy.ts";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 
 const cli = fileURLToPath(new URL("../src/mcp-cli.ts", import.meta.url));
@@ -106,7 +107,7 @@ test("an MCP stdio client discovers the workflow tools and refreshes the legacy 
   assert.doesNotMatch(calls, /thread\/start|turn\/start/);
 });
 
-test("work budget refreshes at each boundary and requests a checkpoint when either window reaches 8%", async t =>
+test("work budget caches healthy reads and requests a checkpoint on a forced fresh read", async t =>
 {
   const { cwd, env, update } = await makeFixture(t);
   const client = await connectStdio(t, cwd, env);
@@ -119,22 +120,46 @@ test("work budget refreshes at each boundary and requests a checkpoint when eith
   assert.ok(!("snapshot" in initial));
 
   await update(15, 81);
-  const reduced = await callTool(client, budgetTool, { effort: "low" });
+  const cached = await callTool(client, budgetTool, { effort: "medium" });
+  assert.equal(cached.remainingPercent, 45);
+  const reduced = await callTool(client, budgetTool, { effort: "low", force: true });
   assert.equal(reduced.status, "short");
   assert.equal(reduced.remainingPercent, 15);
+  assert.equal(reduced.resumeAfter, null);
+  assert.equal(Date.parse(String(reduced.recheckAt)) - Date.parse(String(reduced.observedAt)) >= 179_000, true);
 
   await update(45, 8);
-  const depleted = await callTool(client, budgetTool, { effort: "low" });
+  const depleted = await callTool(client, budgetTool, { effort: "low", force: true });
   assert.equal(depleted.status, "checkpoint");
   assert.equal(depleted.remainingPercent, 8);
   assert.ok(typeof depleted.recheckAt === "string");
   assert.ok(Date.parse(depleted.recheckAt) > Date.now());
   assert.ok(depleted.reason);
   assert.ok(depleted.guidance);
+  assert.ok(Date.parse(String(depleted.resumeAfter)) > Date.now());
+  await update(53, 81);
+  assert.equal((await callTool(client, budgetTool, { effort: "low" })).status, "continue");
 
   const calls = await readFile(join(cwd, "calls.jsonl"), "utf8");
-  assert.equal(calls.match(/account\/rateLimits\/read/g)?.length, 3);
+  assert.equal(calls.match(/account\/rateLimits\/read/g)?.length, 4);
   assert.doesNotMatch(calls, /thread\/start|turn\/start/);
+});
+
+test("simultaneous budget checks share one read and keep their individual effort decisions", async t =>
+{
+  const { cwd, env, update } = await makeFixture(t);
+  await update(23, 81);
+  const client = await connectStdio(t, cwd, env);
+  const [low, high] = await Promise.all([
+    callTool(client, budgetTool, { effort: "low" }),
+    callTool(client, budgetTool, { effort: "high" }),
+  ]);
+  assert.equal(low.status, "continue");
+  assert.equal(high.status, "short");
+  assert.equal(low.recheckAt, high.recheckAt);
+  const calls = await readFile(join(cwd, "calls.jsonl"), "utf8");
+  assert.equal(calls.match(/account\/rateLimits\/read/g)?.length, 1);
+  await assert.rejects(readdir(env.QUOTA_STATE_DIR), { code: "ENOENT" });
 });
 
 test("the settings panel saves independent pause thresholds and disables automatic quota checks", async t =>
@@ -169,6 +194,7 @@ test("the settings panel saves independent pause thresholds and disables automat
   const inactive = await callTool(client, budgetTool, { effort: "high" });
   assert.equal(inactive.status, "continue");
   assert.equal(inactive.remainingPercent, null);
+  assert.equal((await client.callTool({ name: quotaTool, arguments: {} })).isError, true);
   assert.equal(await readFile(join(cwd, "calls.jsonl"), "utf8"), before);
   await client.close();
 
@@ -178,20 +204,94 @@ test("the settings panel saves independent pause thresholds and disables automat
   assert.equal((await callTool(resumed, budgetTool, { effort: "low" })).status, "checkpoint");
 });
 
-test("an App Server outage returns an unavailable budget without invented quota", async t =>
+test("an App Server outage allows work to continue without invented quota", async t =>
 {
   const { cwd, env } = await makeFixture(t, "network");
   const client = await connectStdio(t, cwd, env, [cli]);
 
   const budget = await callTool(client, budgetTool, { effort: "high" });
-  assert.equal(budget.status, "unavailable");
+  assert.equal(budget.status, "continue");
   assert.equal(budget.remainingPercent, null);
   assert.ok(budget.reason);
-  assert.ok(budget.guidance);
+  assert.match(String(budget.guidance), /正常继续/);
+  const callsBefore = await readFile(join(cwd, "calls.jsonl"), "utf8");
+  assert.equal(callsBefore.match(/account\/rateLimits\/read/g)?.length, 1);
+  const cooled = await callTool(client, budgetTool, { effort: "low" });
+  assert.equal(cooled.recheckAt, budget.recheckAt);
+  assert.equal(cooled.resumeAfter, null);
+  await assert.rejects(readdir(env.QUOTA_STATE_DIR), { code: "ENOENT" });
+  assert.equal(await readFile(join(cwd, "calls.jsonl"), "utf8").catch(() => ""), callsBefore);
 
   const result = await client.callTool({ name: quotaTool, arguments: {} });
   assert.equal(result.isError, true);
   assert.doesNotMatch(JSON.stringify(result), /remainingPercent|fixture-usage|original-user/);
+});
+
+test("a confirmed server refusal can pause with no guessed reset time", async t =>
+{
+  const { cwd, env } = await makeFixture(t, "quota-read-limit");
+  const client = await connectStdio(t, cwd, env);
+  const budget = await callTool(client, budgetTool, { effort: "high" });
+  assert.equal(budget.status, "checkpoint");
+  assert.equal(budget.remainingPercent, null);
+  assert.equal(budget.resumeAfter, null);
+  assert.match(String(budget.reason), /服务端报告额度限制/);
+  assert.ok(Math.abs(Date.now() - Date.parse(String(budget.observedAt))) < 10_000);
+});
+
+test("missing usage permission and old refusal snapshots continue without a checkpoint", async t =>
+{
+  const now = Date.now();
+  const stale = evaluateQuotaPolicy({
+    source: "account/rateLimits/read",
+    observedAt: new Date(now - 61_000).toISOString(),
+    ordinaryUsageAllowed: false,
+    buckets: [],
+  }, "high", now);
+  assert.equal(stale.status, "continue");
+  assert.equal(stale.resumeAfter, null);
+
+  const { cwd, env } = await makeFixture(t, "unknown");
+  const client = await connectStdio(t, cwd, env);
+  const budget = await callTool(client, budgetTool, { effort: "high" });
+  assert.equal(budget.status, "continue");
+  assert.equal(budget.remainingPercent, null);
+  assert.equal(budget.resumeAfter, null);
+});
+
+test("normal cache expires after 45 seconds and failed reads cool down for 180 seconds", async t =>
+{
+  const { cwd, env, update } = await makeFixture(t);
+  for (const [name, value] of Object.entries(env))
+  {
+    const previous = process.env[name];
+    process.env[name] = value;
+    t.after(() =>
+    {
+      if (previous === undefined) delete process.env[name];
+      else process.env[name] = previous;
+    });
+  }
+  const now = Date.now();
+  t.mock.timers.enable({ apis: ["Date"], now });
+  assert.equal((await readQuotaPolicy("low", { cwd })).remainingPercent, 45);
+  await update(38, 81);
+  t.mock.timers.setTime(now + 44_999);
+  assert.equal((await readQuotaPolicy("low", { cwd })).remainingPercent, 45);
+  t.mock.timers.setTime(now + 45_000);
+  assert.equal((await readQuotaPolicy("low", { cwd })).remainingPercent, 38);
+
+  const failedAt = now + 50_000;
+  t.mock.timers.setTime(failedAt);
+  await writeFile(join(cwd, "settings.json"), JSON.stringify({ mode: "network", short: 38, weekly: 81 }));
+  assert.equal((await readQuotaPolicy("low", { cwd, force: true })).remainingPercent, null);
+  await update(51, 81);
+  t.mock.timers.setTime(failedAt + 179_999);
+  assert.equal((await readQuotaPolicy("low", { cwd })).remainingPercent, null);
+  t.mock.timers.setTime(failedAt + 180_000);
+  assert.equal((await readQuotaPolicy("low", { cwd })).remainingPercent, 51);
+  const calls = await readFile(join(cwd, "calls.jsonl"), "utf8");
+  assert.equal(calls.match(/account\/rateLimits\/read/g)?.length, 4);
 });
 
 test("checkpoint state survives a new MCP process and an unknown checkpoint ID reveals no state", async t =>
@@ -212,6 +312,7 @@ test("checkpoint state survives a new MCP process and an unknown checkpoint ID r
   await first.close();
 
   const second = await connectStdio(t, cwd, env);
+  assert.deepEqual(await callTool(second, saveTool, checkpoint), saved);
   const restored = await callTool(second, loadTool, { checkpointId: saved.checkpointId });
   assert.equal(restored.checkpointId, saved.checkpointId);
   assert.equal(restored.savedAt, saved.savedAt);
