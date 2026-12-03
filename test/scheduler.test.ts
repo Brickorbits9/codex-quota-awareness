@@ -64,7 +64,20 @@ function setup(t: TestContext, taskPlan = plan) {
     cwd: repo, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"],
     env: { ...process.env, QUOTA_CODEX_BIN: fixtureBinary, QUOTA_FIXTURE_DIR: dir },
   });
-  return { root, repo, dir, stateDir, git, options, task, settings, calls, count, tick, runCli, forward: (ms: number) => { now += ms; } };
+  const advanceToDue = () =>
+  {
+    const state = new State(stateDir, true);
+    try
+    {
+      now = Math.max(now, state.get(task.id)!.next);
+    }
+    finally
+    {
+      state.close();
+    }
+  };
+  return { root, repo, dir, stateDir, git, options, task, settings, calls, count, tick, runCli, advanceToDue,
+    forward: (ms: number) => { now += ms; } };
 }
 
 test("two accepted steps survive separate CLI processes and keep the source checkout untouched", t => {
@@ -127,7 +140,7 @@ test("the scheduler uses each configured cutoff and honors the pause switch", as
   assert.match((await s.tick())?.reason ?? "", /达到暂停阈值/);
   assert.equal(s.count("turn/start"), 1);
   s.runCli("resume", s.task.id);
-  s.forward(1000);
+  s.advanceToDue();
   s.settings("normal", 3, 90);
   assert.equal((await s.tick())?.phase, "waiting_quota");
   assert.equal(s.count("turn/start"), 1);
@@ -183,7 +196,7 @@ test("an older confirmed wait is preserved until a fresh read permits dispatch",
   state.close();
   s.settings("network");
   s.runCli("resume", s.task.id);
-  s.forward(1000);
+  s.advanceToDue();
   const waiting = await s.tick();
   assert.equal(waiting?.phase, "waiting_quota");
   assert.equal(waiting?.quotaWait?.reason, "threshold");
@@ -304,7 +317,7 @@ test("an unknown dispatch remains on hold, including after an explicit resume re
   s.settings();
   assert.equal((await s.tick())?.phase, "needs_review");
   s.runCli("resume", s.task.id);
-  s.forward(6000);
+  s.advanceToDue();
   assert.equal((await s.tick())?.phase, "needs_review");
   assert.equal(s.count("turn/start"), 1);
 });
@@ -412,7 +425,7 @@ test("manual changes are preserved and require explicit acceptance", async t => 
   assert.equal((await s.tick())?.phase, "needs_review");
   assert.equal(readFileSync(join(worktree, "manual.txt"), "utf8"), "keep me");
   s.runCli("resume", s.task.id, "--accept-changes");
-  s.forward(6000);
+  s.advanceToDue();
   assert.equal((await s.tick())?.phase, "complete");
 });
 
@@ -436,7 +449,7 @@ test("the worker lock prevents concurrent turns and manual pause persists", asyn
   assert.equal(await s.tick(), undefined);
   s.settings();
   s.runCli("resume", s.task.id);
-  s.forward(6000);
+  s.advanceToDue();
   assert.equal((await s.tick())?.checks.filter(check => check.accepted).length, 1);
 });
 
