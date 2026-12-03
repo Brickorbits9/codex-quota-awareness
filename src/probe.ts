@@ -1,6 +1,6 @@
 import { setTimeout as delay } from "node:timers/promises";
 import type { Turn } from "../.generated/v2/Turn.ts";
-import { AppServer } from "./app-server.ts";
+import { AppServer, AppServerError } from "./app-server.ts";
 import type { AppServerOptions } from "./app-server.ts";
 import { summarizeBucket, summarizeRateLimits } from "./quota.ts";
 
@@ -40,12 +40,23 @@ function recordQuotaUpdates(server: AppServer) {
   };
 }
 
+export class ConfirmedQuotaLimitError extends Error
+{
+}
+
 export async function inspectQuota(options: AppServerOptions, watchSeconds = 0) {
   const server = await AppServer.connect(options);
   const updates = recordQuotaUpdates(server);
   try {
     const account = await readAccount(server);
-    const initial = await readLimits(server);
+    const initial = await readLimits(server).catch(error =>
+    {
+      if (account.type === "chatgpt" && error instanceof AppServerError && error.rateLimited)
+      {
+        throw new ConfirmedQuotaLimitError("服务端报告额度限制。", { cause: error });
+      }
+      throw error;
+    });
     if (!watchSeconds) return { account, snapshot: initial };
     const watchMs = watchSeconds * 1000;
     await server.waitFor(delay(watchMs, undefined, { ref: false }), watchMs + 1000,

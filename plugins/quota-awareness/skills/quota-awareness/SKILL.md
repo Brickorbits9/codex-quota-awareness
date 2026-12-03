@@ -1,6 +1,6 @@
 ---
 name: quota-awareness
-description: Use automatically for substantive multi-stage or time-consuming work such as coding, research, or creating deliverables, when resuming a checkpoint, or when asked about current quota.
+description: Use for explicitly long-running work, an explicit quota request, or resuming a saved quota checkpoint. Skip ordinary conversations, short work, and single short deliverables.
 ---
 
 # 额度感知任务
@@ -14,7 +14,7 @@ description: Use automatically for substantive multi-stage or time-consuming wor
 - checkpoint：仅在可信实时额度达到用户阈值或服务端明确拒绝用量时收尾，保存真实进度、产物、验证与接续动作一次，再暂停。
 - unavailable：正常继续；到达复查时间后且仍有大量工作时再查。不得因读取失败暂停。
 
-暂停后报告检查点 ID；恢复时读取原记录并核对产物，检查一次额度。只有用户明确要求额度诊断才调用 read_codex_quota。若可用且用户授权了定时恢复，则依据可信重置时间安排恢复；无法安排时明确说明，不声称已设置。已登记的独立调度器保留其安全校验。
+用户要求暂停或保存时，也可记录已有进度一次。暂停后报告检查点 ID。恢复时读取原记录、核对产物，并在监管开启时检查一次额度。只有用户明确要求额度诊断才调用 read_codex_quota。只有客户端支持同会话定时接续且用户已授权时，才用 resumeAfter 安排恢复。Work 检查点本身只保存记录。已登记的本地任务由调度器按计划续做。
 
 ## 管理已登记任务
 
@@ -29,4 +29,4 @@ description: Use automatically for substantive multi-stage or time-consuming wor
 
 ## 原生 Work 或 Computer Use 交接
 
-当现有聊天由云端编排时，把任务状态作为人工或同聊天计划任务可以读取的交接。通过任务 ID 和报告核对进度。需要处理 GUI 时，记录应用、文档或页面、最后可确认的动作、预期界面状态、产物路径及下一步。恢复先观察当前界面，外部动作以目标系统的可见记录为准。此交接流程需要目标聊天实际能访问该项目和报告。
+当现有聊天由云端编排时，保存可供同一聊天接续时读取的任务状态。通过任务 ID 和报告核对进度。需要处理 GUI 时，记录应用、文档或页面、最后可确认的动作、预期界面状态、产物路径及下一步。恢复先观察当前界面，外部动作以目标系统的可见记录为准。此交接流程需要目标聊天实际能访问该项目和报告。

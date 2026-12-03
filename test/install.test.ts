@@ -1,0 +1,51 @@
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { delimiter, join } from "node:path";
+import { test } from "node:test";
+import { fileURLToPath } from "node:url";
+
+test("installing an upgrade preserves disabled Codex registrations and refreshes the plugin cache", {
+  skip: process.platform === "win32",
+}, t =>
+{
+  const directory = mkdtempSync(join(tmpdir(), "quota-installer-test-"));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const prefix = join(directory, "prefix");
+  const codexDirectory = join(directory, "codex");
+  const commands = join(directory, "commands");
+  const plugin = fileURLToPath(new URL("../plugins/quota-awareness", import.meta.url));
+  const packagePlugin = join(prefix, "lib", "node_modules", "codex-quota-awareness", "plugins", "quota-awareness");
+  const cache = join(codexDirectory, "plugins", "cache", "quota-awareness-local", "quota-awareness");
+  const manifest = join(".codex-plugin", "plugin.json");
+  const currentManifest = readFileSync(join(plugin, manifest), "utf8");
+  const { version } = JSON.parse(currentManifest);
+  const config = join(codexDirectory, "config.toml");
+  const originalConfig = '[plugins."quota-awareness@quota-awareness-local"]\nenabled = false\n\n[mcp_servers.quota-awareness]\ncommand = "/usr/bin/false"\nenabled = false\n';
+
+  mkdirSync(commands);
+  mkdirSync(join(prefix, "bin"), { recursive: true });
+  mkdirSync(join(cache, "0.0.1"), { recursive: true });
+  cpSync(plugin, packagePlugin, { recursive: true });
+  writeFileSync(config, originalConfig);
+  writeFileSync(join(prefix, "bin", "quota-awareness-mcp"), "");
+  writeFileSync(join(commands, "npm"), `#!/bin/sh\nif [ "$1" = pack ]; then printf '%s\\n' '[{"filename":"release.tgz"}]'; fi\n`, { mode: 0o700 });
+  const codex = join(commands, "codex");
+  writeFileSync(codex, `#!/bin/sh\nif [ "$1" != --version ]; then exit 93; fi\nprintf '%s\\n' 'codex-cli 0.172.0-alpha.2'\n`, { mode: 0o700 });
+
+  const installer = fileURLToPath(new URL("../scripts/install.mjs", import.meta.url));
+  const args = [installer, "--prefix", prefix, "--preserve-disabled"];
+  const env = {
+    ...process.env,
+    CODEX_HOME: codexDirectory,
+    QUOTA_CODEX_BIN: codex,
+    PATH: [commands, process.env.PATH ?? ""].join(delimiter),
+  };
+  execFileSync(process.execPath, args, { env });
+  execFileSync(process.execPath, args, { env });
+
+  assert.equal(readFileSync(config, "utf8"), originalConfig);
+  assert.equal(readFileSync(join(cache, version, manifest), "utf8"), currentManifest);
+  assert.deepEqual(readdirSync(cache).sort(), ["0.0.1", version].sort());
+});

@@ -104,7 +104,7 @@ async function control(state: State, id: string, action: "pause" | "resume" | "c
   return state.update(id, current => {
     if (current.phase === "complete" || current.phase === "cancelled") throw new Error("任务已经结束。");
     if (action === "resume") {
-      if (!["paused", "waiting_quota", "waiting_hours", "needs_review"].includes(current.phase)) {
+      if (!["paused", "waiting_quota", "waiting_connection", "waiting_hours", "needs_review"].includes(current.phase)) {
         throw new Error("该任务没有处于等待或暂停状态。");
       }
       current.control = null;

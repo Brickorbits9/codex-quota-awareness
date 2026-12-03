@@ -1,4 +1,5 @@
 import { realpathSync } from "node:fs";
+import { join, relative, sep } from "node:path";
 import { readQuotaSettings } from "./settings.ts";
 import { State } from "./state.ts";
 import type { Task } from "./state.ts";
@@ -14,11 +15,15 @@ type HookInput = {
 function managedTask(directory: string, cwd: string, sessionId: string): Task | undefined
 {
   if (!State.exists(directory)) return undefined;
+  const id = relative(join(realpathSync(directory), "worktrees"), cwd);
+  if (!id || id === ".." || id.includes(sep)) return undefined;
   const state = new State(directory, true);
   try
   {
-    return state.all().find(task => task.thread === sessionId && task.worktree === cwd &&
-      (task.phase === "running" || task.phase === "closing"));
+    const task = state.get(id);
+    if (task?.thread === sessionId && task.worktree === cwd &&
+        (task.phase === "running" || task.phase === "closing")) return task;
+    return undefined;
   }
   finally
   {
@@ -26,7 +31,7 @@ function managedTask(directory: string, cwd: string, sessionId: string): Task | 
   }
 }
 
-function additionalContext(hookEventName: "UserPromptSubmit" | "PostToolUse", text: string)
+function additionalContext(hookEventName: "UserPromptSubmit", text: string)
 {
   return { hookSpecificOutput: { hookEventName, additionalContext: text } };
 }
@@ -66,10 +71,8 @@ export async function hookOutput(directory: string): Promise<unknown>
   {
     return undefined;
   }
-  if (!readQuotaSettings(directory).enabled) return undefined;
+  if (input.hook_event_name !== "UserPromptSubmit" && input.hook_event_name !== "PreToolUse") return undefined;
   const cwd = realpathSync(input.cwd);
   const active = managedTask(directory, cwd, input.session_id);
-  if (active) return managedOutput(active, input);
-  // Ordinary interactive turns never probe quota from a hook. The long-task skill/MCP owns that decision.
-  return undefined;
+  return active && readQuotaSettings(directory).enabled ? managedOutput(active, input) : undefined;
 }

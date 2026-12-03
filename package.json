@@ -1,9 +1,12 @@
 {
   "name": "codex-quota-awareness",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "private": true,
   "type": "module",
-  "imports": { "#quota-settings-panel": "./ui/settings.html" },
+  "imports": {
+    "#quota-settings-panel": "./ui/settings.html",
+    "#quota-awareness-logo": "./plugins/quota-awareness/assets/logo.png"
+  },
   "engines": {
     "node": ">=24"
   },

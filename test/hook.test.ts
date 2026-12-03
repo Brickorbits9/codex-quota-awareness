@@ -69,6 +69,8 @@ test("the deadline hook keeps the existing managed worker decisions without a se
   {
     state.close();
   }
+  assert.equal(s.run("UserPromptSubmit"), "");
+  assert.equal(s.run("UserPromptSubmit", { cwd: worktree, session_id: randomUUID() }), "");
   const initial = JSON.parse(s.run("UserPromptSubmit", { cwd: worktree })).hookSpecificOutput;
   assert.match(initial.additionalContext, /受额度调度。当前步骤/);
   const blocked = JSON.parse(s.run("PreToolUse", { cwd: worktree, tool_input: { command: "npm ci" } }));

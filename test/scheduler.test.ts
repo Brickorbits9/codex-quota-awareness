@@ -47,7 +47,7 @@ function setup(t: TestContext, taskPlan = plan) {
   git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.test", "commit", "-qm", "base");
   let now = Date.now();
   const options = { now: () => now, command: { binary: process.execPath, args: [fixture, dir] }, pollMs: 50, graceMs: 110 };
-  const settings = (mode = "normal", short = 40, weekly = 90, user = "original-user", shortResetSeconds?: number) =>
+  const settings = (mode = "normal", short = 40, weekly = 90, user: string | null = "original-user", shortResetSeconds?: number) =>
     writeFileSync(join(dir, "settings.json"), JSON.stringify({ mode, short, weekly, user, shortResetSeconds }));
   settings();
   const start = new State(stateDir);
@@ -84,12 +84,14 @@ test("two accepted steps survive separate CLI processes and keep the source chec
   assert.equal(s.count("thread/start"), 1);
   assert.equal(s.count("thread/resume"), 1);
   assert.equal(s.count("turn/start"), 2);
+  assert.equal(s.count("account/rateLimits/read"), 2);
+  assert.equal(s.count("account/read"), 2);
 });
 
 test("25 to 7 percent triggers one steer, one interrupt and preserves both accepted and partial work", async t => {
   const s = setup(t);
   await s.tick();
-  s.settings("drop", 25);
+  s.settings("drop", 25, 90, "original-user", 120);
   const second = await s.tick();
   assert.equal(second?.phase, "waiting_quota");
   assert.deepEqual(second?.checks.map(check => check.accepted), [true, false]);
@@ -99,15 +101,19 @@ test("25 to 7 percent triggers one steer, one interrupt and preserves both accep
   assert.equal(s.git("show", `${second?.checks[1]?.ref}:two.txt`), "partial\n");
   assert.match(renderReport(second!), /已验收 1\/2/);
   assert.equal(await s.tick(), undefined);
+  assert.ok(second!.next >= s.options.now() + 120_000);
   s.forward(35_000);
-  s.settings("normal", 70, 7);
-  assert.equal((await s.tick())?.phase, "waiting_quota");
+  assert.equal(await s.tick(), undefined);
+  assert.equal(s.count("account/rateLimits/read"), 2);
   assert.equal(s.count("turn/start"), 2);
-  s.forward(35_000);
+  s.forward(second!.next - s.options.now());
   s.settings("normal", 70, 55);
-  const complete = await s.tick();
+  const [complete, duplicate] = await Promise.all([s.tick(), s.tick()]);
   assert.equal(complete?.phase, "complete");
+  assert.equal(duplicate, undefined);
+  assert.equal(s.count("turn/start"), 3);
   assert.deepEqual(complete?.checks.map(check => [check.step, check.accepted]), [["one", true], ["two", false], ["two", true]]);
+  assert.equal(new Set(complete?.checks.map(check => check.attempt)).size, 3);
   assert.equal(new Set(s.calls().filter(call => call.method === "turn/start").map(call => call.thread)).size, 1);
 });
 
@@ -120,85 +126,125 @@ test("the scheduler uses each configured cutoff and honors the pause switch", as
   s.settings("normal", 90, 2);
   assert.match((await s.tick())?.reason ?? "", /达到暂停阈值/);
   assert.equal(s.count("turn/start"), 1);
-  s.forward(35_000);
+  s.runCli("resume", s.task.id);
+  s.forward(1000);
   s.settings("normal", 3, 90);
   assert.equal((await s.tick())?.phase, "waiting_quota");
   assert.equal(s.count("turn/start"), 1);
   patchQuotaSettings({ enabled: false }, s.stateDir);
-  s.forward(35_000);
   assert.equal((await s.tick())?.phase, "complete");
   assert.equal(s.count("turn/start"), 2);
 });
 
-test("a model checkpoint waits for better quota and resumes the same step and thread", async t =>
+test("a short budget dispatches a bounded step even when its estimated cost exceeds the margin", async t =>
 {
-  const s = setup(t);
-  await s.tick();
-  s.settings("model-defers", 25);
-  const deferred = await s.tick();
-  const saved = deferred?.checks.at(-1);
-  assert.equal(deferred?.phase, "waiting_quota");
-  assert.equal(deferred?.partial, "two");
-  assert.equal(deferred?.attempt, null);
-  assert.equal(saved?.accepted, false);
-  assert.deepEqual(saved?.verification, []);
-  assert.equal(saved?.quotaDeferral?.remaining, 25);
-  assert.equal(s.git("show", `${saved?.ref}:two.txt`), "partial\n");
+  const steps = plan.steps.map(step => ({ ...step, cost: "medium" as const }));
+  const s = setup(t, { ...plan, steps });
+  s.settings("normal", 9);
+  const done = await s.tick();
+  assert.equal(done?.phase, "ready");
+  assert.equal(done?.budget?.band, "short");
+  assert.equal(done?.checks[0]?.accepted, true);
   assert.equal(s.count("turn/steer"), 0);
   assert.equal(s.count("turn/interrupt"), 0);
-  assert.equal(await s.tick(), undefined);
-
-  s.forward(35_000);
-  s.settings("normal", 25);
-  const same = await s.tick();
-  assert.equal(same?.phase, "waiting_quota");
-  assert.equal(s.count("turn/start"), 2);
-  assert.equal(readFileSync(join(s.task.worktree, "two.txt"), "utf8"), "partial\n");
-
-  s.forward(35_000);
-  s.settings("normal", 35);
-  const done = await s.tick();
-  assert.equal(done?.phase, "complete");
-  assert.deepEqual(done?.checks.map(check => [check.step, check.accepted]), [["one", true], ["two", false], ["two", true]]);
-  assert.equal(new Set(s.calls().filter(call => call.method === "turn/start").map(call => call.thread)).size, 1);
-  assert.equal(s.count("thread/start"), 1);
 });
 
-test("a fresh allowance window lets a checkpoint resume at the same percentage", async t =>
+test("a confirmed wait requires a fresh read and backs off when the reset arrives without one", async t =>
 {
   const s = setup(t);
-  s.settings("model-defers", 25, 90, "original-user", 20);
-  const deferred = await s.tick();
-  assert.equal(deferred?.phase, "waiting_quota");
-  assert.ok(deferred?.checks[0]?.quotaDeferral?.resetAt);
-  s.forward(35_000);
-  s.settings("normal", 25);
-  const resumed = await s.tick();
-  assert.equal(resumed?.checks[1]?.accepted, true);
-  assert.equal(resumed?.checks[1]?.step, "one");
-  assert.equal(resumed?.thread, deferred.thread);
+  s.settings("normal", 5, 90, "original-user", 40);
+  const first = await s.tick();
+  assert.equal(first?.phase, "waiting_quota");
+  s.forward(first!.next - s.options.now());
+  s.settings("network");
+  const unknown = await s.tick();
+  assert.equal(unknown?.phase, "waiting_quota");
+  assert.equal(unknown?.budget?.band, "unknown");
+  assert.match(unknown?.reason ?? "", /先前的额度限制/);
+  assert.equal(unknown?.next, s.options.now() + 60_000);
+  assert.equal(s.count("turn/start"), 0);
+  s.settings("normal");
+  s.forward(60_000);
+  assert.equal((await s.tick())?.checks[0]?.accepted, true);
 });
 
-test("recovery honors a persisted model checkpoint when the turn response was lost", async t =>
+test("an older confirmed wait is preserved until a fresh read permits dispatch", async t =>
+{
+  const s = setup(t);
+  s.settings("normal", 7);
+  assert.equal((await s.tick())?.budget?.band, "stop");
+  const state = new State(s.stateDir);
+  state.update(s.task.id, current =>
+  {
+    current.quotaWait = undefined;
+    current.budget!.stopReason = undefined;
+    current.budget!.resetAt = undefined;
+  });
+  state.close();
+  s.settings("network");
+  s.runCli("resume", s.task.id);
+  s.forward(1000);
+  const waiting = await s.tick();
+  assert.equal(waiting?.phase, "waiting_quota");
+  assert.equal(waiting?.quotaWait?.reason, "threshold");
+  assert.equal(s.count("turn/start"), 0);
+  s.settings();
+  s.forward(waiting!.next - s.options.now());
+  assert.equal((await s.tick())?.checks[0]?.accepted, true);
+  assert.equal(s.count("turn/start"), 1);
+});
+
+test("a previous release's unknown-quota interruption can reconcile without reviving its pause", async t =>
+{
+  const s = setup(t);
+  s.settings("disconnect");
+  assert.equal((await s.tick())?.phase, "running");
+  const state = new State(s.stateDir);
+  state.update(s.task.id, current =>
+  {
+    current.attempt!.quotaPolicy = undefined;
+    current.attempt!.closure = "quota";
+    current.budget = { band: "unknown", remaining: null, reason: "read failed", nextCheck: s.options.now() };
+  });
+  state.close();
+  s.settings("network");
+  s.forward(6000);
+  const recovered = await s.tick();
+  assert.equal(recovered?.phase, "ready");
+  assert.equal(recovered?.checks[0]?.accepted, true);
+  assert.equal(recovered?.checks.length, 1);
+  assert.equal(s.count("turn/start"), 1);
+});
+
+test("recovery keeps an older partial checkpoint without reviving its subjective quota hold", async t =>
 {
   const s = setup(t);
   s.settings("model-defers-disconnect");
   assert.equal((await s.tick())?.phase, "running");
+  const state = new State(s.stateDir);
+  state.update(s.task.id, current => { current.attempt!.quotaPolicy = undefined; });
+  state.close();
   s.forward(6000);
   const deferred = await s.tick();
-  assert.equal(deferred?.phase, "waiting_quota");
-  assert.equal(deferred?.checks[0]?.quotaDeferral?.remaining, 40);
+  assert.equal(deferred?.phase, "ready");
+  assert.equal(deferred?.partial, "one");
   assert.equal(s.git("show", `${deferred?.checks[0]?.ref}:one.txt`), "partial one\n");
   assert.equal(s.count("turn/start"), 1);
+  s.settings();
+  const resumed = await s.tick();
+  assert.equal(resumed?.checks[1]?.accepted, true);
+  assert.equal(resumed?.checks[1]?.step, "one");
+  assert.equal(resumed?.thread, deferred?.thread);
 });
 
-test("a checkpoint marker in commentary cannot defer a turn", async t =>
+test("a model checkpoint marker cannot defer a newly dispatched turn", async t =>
 {
   const s = setup(t);
-  s.settings("commentary-marker");
+  s.settings("untrusted-marker");
   const done = await s.tick();
   assert.equal(done?.phase, "ready");
   assert.equal(done?.checks[0]?.accepted, true);
+  assert.doesNotMatch(s.calls().find(call => call.method === "turn/start")?.text ?? "", /quota-checkpoint/);
 });
 
 test("a lost turn/start response is reconciled by its persisted marker with no rerun", async t => {
@@ -226,14 +272,14 @@ test("an in-flight full quota reply cannot overwrite a newer low-quota notificat
 
 test("a low-quota notification during the final quota read blocks dispatch and allows confirmed recovery", async t => {
   const s = setup(t);
-  s.settings("dispatch-race", 25);
+  s.settings("dispatch-race", 25, 90, "original-user", 40);
   const waiting = await s.tick();
   assert.equal(waiting?.phase, "waiting_quota");
   assert.equal(waiting?.budget?.remaining, 7);
   assert.equal(waiting?.attempt, null);
   assert.equal(s.count("turn/start"), 0);
   s.settings();
-  s.forward(35_000);
+  s.forward(waiting!.next - s.options.now());
   const resumed = await s.tick();
   assert.equal(resumed?.checks[0]?.accepted, true);
   assert.equal(resumed?.thread, waiting?.thread);
@@ -241,7 +287,7 @@ test("a low-quota notification during the final quota read blocks dispatch and a
   assert.equal(s.count("turn/start"), 1);
 });
 
-test("an account change during the final quota read blocks dispatch", async t => {
+test("an account change during thread setup blocks dispatch", async t => {
   const s = setup(t);
   s.settings("account-race");
   const task = await s.tick();
@@ -263,16 +309,85 @@ test("an unknown dispatch remains on hold, including after an explicit resume re
   assert.equal(s.count("turn/start"), 1);
 });
 
-test("a sleep-sized clock jump and network failure still require a fresh read", async t => {
+test("a sleep-sized clock jump after account verification failure requires a fresh read", async t => {
   const s = setup(t);
-  s.settings("network");
+  s.settings("account-network");
   const failed = await s.tick();
-  assert.equal(failed?.phase, "waiting_quota");
+  assert.equal(failed?.phase, "waiting_connection");
+  assert.equal(s.count("account/rateLimits/read"), 0);
   assert.equal(s.count("turn/start"), 0);
   assert.equal(await s.tick(), undefined);
   s.forward(90_000);
   s.settings();
   assert.equal((await s.tick())?.checks[0]?.accepted, true);
+});
+
+test("unavailable readings continue when the account is verified", async t =>
+{
+  const s = setup(t);
+  s.settings("network");
+  const first = await s.tick();
+  assert.equal(first?.phase, "ready");
+  assert.equal(first?.budget?.band, "unknown");
+  assert.equal(first?.checks[0]?.accepted, true);
+  s.settings("unknown");
+  assert.equal((await s.tick())?.phase, "complete");
+  assert.equal(s.count("account/rateLimits/read"), 2);
+  assert.equal(s.count("turn/steer"), 0);
+  assert.equal(s.count("turn/interrupt"), 0);
+});
+
+test("active quota read failures use a cooldown without stopping the turn", async t =>
+{
+  const s = setup(t);
+  s.settings("network-active");
+  const first = await s.tick();
+  assert.equal(first?.phase, "ready");
+  assert.equal(first?.budget?.band, "unknown");
+  assert.equal(first?.checks[0]?.accepted, true);
+  assert.equal(s.count("account/rateLimits/read"), 2);
+  assert.equal(s.count("turn/steer"), 0);
+  assert.equal(s.count("turn/interrupt"), 0);
+});
+
+test("an explicit active service limit is observed even after the initial quota read fails", async t =>
+{
+  const s = setup(t);
+  s.settings("network-limited");
+  const stopped = await s.tick();
+  assert.equal(stopped?.phase, "waiting_quota");
+  assert.equal(stopped?.budget?.stopReason, "service");
+  assert.equal(s.count("account/rateLimits/read"), 1);
+  assert.equal(s.count("turn/steer"), 1);
+  assert.equal(s.count("turn/interrupt"), 1);
+});
+
+test("an older usage-only account still requires verification before another dispatch", async t =>
+{
+  const s = setup(t);
+  s.settings("normal", 40, 90, null);
+  const first = await s.tick();
+  assert.equal(first?.identity?.user, null);
+  assert.ok(first?.identity?.usage);
+  s.settings("quota-read-limit", 40, 90, "different-user");
+  const limited = await s.tick();
+  assert.deepEqual(limited?.identity, first?.identity);
+  assert.equal(limited?.phase, "waiting_quota");
+  s.settings("network", 40, 90, "different-user");
+  s.forward(limited!.next - s.options.now());
+  assert.equal((await s.tick())?.phase, "waiting_connection");
+  assert.equal(s.count("turn/start"), 1);
+});
+
+test("a definitive release rejection from the quota endpoint remains a service limit with thresholds disabled", async t =>
+{
+  const s = setup(t);
+  patchQuotaSettings({ enabled: false }, s.stateDir);
+  s.settings("quota-read-limit");
+  const result = await s.tick();
+  assert.equal(result?.phase, "waiting_quota");
+  assert.equal(result?.budget?.stopReason, "service");
+  assert.equal(s.count("turn/start"), 0);
 });
 
 test("a definitive usage-limit rejection waits for quota without leaving an ambiguous intent", async t => {
@@ -325,16 +440,16 @@ test("the worker lock prevents concurrent turns and manual pause persists", asyn
   assert.equal((await s.tick())?.checks.filter(check => check.accepted).length, 1);
 });
 
-test("overnight hours and stale snapshots do not authorize dispatch", () => {
+test("overnight hours are respected and stale snapshots cannot confirm a stop", () => {
   const overnight: TaskPlan = { ...plan, hours: [{ days: [1], start: "22:00", end: "02:00" }] };
   const monday = Date.parse("2026-11-23T13:59:00.000Z");
   assert.equal(nextAllowedAt(overnight, monday), monday + 60_000);
   assert.equal(canRunAt(overnight, Date.parse("2026-11-23T17:00:00.000Z")), true);
   assert.equal(canRunAt(overnight, Date.parse("2026-11-23T18:00:00.000Z")), false);
   const budget = budgetFor({ source: "account/rateLimits/read", observedAt: new Date(monday).toISOString(),
-    ordinaryUsageAllowed: true, buckets: [] }, plan, null, monday + 61_000);
+    ordinaryUsageAllowed: false, buckets: [] }, plan, null, monday + 61_000);
   assert.equal(budget.band, "unknown");
-  assert.equal(chooseStep(plan, [], budget), undefined);
+  assert.equal(chooseStep(plan, [], budget)?.id, "one");
 });
 
 test("LaunchAgent XML quotes arguments for paths containing special characters", () => {
