@@ -1,24 +1,35 @@
 import { setTimeout as delay } from "node:timers/promises";
+import { realpathSync } from "node:fs";
 import type { Turn } from "../.generated/v2/Turn.ts";
 import { AppServer, AppServerError } from "./app-server.ts";
 import type { AppServerOptions } from "./app-server.ts";
+import { budgetFor } from "./budget.ts";
 import { summarizeBucket, summarizeRateLimits } from "./quota.ts";
 
 const marker = "QUOTA_PROBE_OK";
 const readOnly = { sandbox: "read-only", approvalPolicy: "never" } as const;
 
-async function readAccount(server: AppServer) {
-  const { account } = await server.request("account/read", { refreshToken: false });
-  return { type: account?.type ?? null, planType: account?.type === "chatgpt" ? account.planType : null };
+function knownIdentifier(value: unknown)
+{
+  return typeof value === "string" && value.trim().length > 0;
 }
 
-async function readLimits(server: AppServer) {
-  return summarizeRateLimits(await server.request("account/rateLimits/read", { excludeResetCreditDetails: true }));
+async function readAccount(server: AppServer)
+{
+  const { account: raw, userId } = await server.request("account/read", { refreshToken: false });
+  const account = { type: raw?.type ?? null, planType: raw?.type === "chatgpt" ? raw.planType : null };
+  return { account, userIdentified: knownIdentifier(userId) };
+}
+
+async function readLimits(server: AppServer)
+{
+  const response = await server.request("account/rateLimits/read", { excludeResetCreditDetails: true });
+  return { snapshot: summarizeRateLimits(response), usageIdentified: knownIdentifier(response.accountId) };
 }
 
 async function tryReadLimits(server: AppServer) {
   try {
-    return await readLimits(server);
+    return (await readLimits(server)).snapshot;
   } catch (error) {
     return { error: error instanceof Error ? error.message : "额度读取失败。" };
   }
@@ -29,7 +40,8 @@ function recordQuotaUpdates(server: AppServer) {
   let count = 0;
   const stop = server.subscribe(event => {
     if (event.method !== "account/rateLimits/updated") return;
-    const raw = event.params.rateLimits;
+    const raw = event.params?.rateLimits;
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return;
     const bucket = summarizeBucket(raw.limitId ?? null, raw);
     count++;
     latest.set(bucket.limitId, { observedAt: new Date().toISOString(), bucket });
@@ -44,43 +56,78 @@ export class ConfirmedQuotaLimitError extends Error
 {
 }
 
-export async function inspectQuota(options: AppServerOptions, watchSeconds = 0) {
+export class QuotaAccountChangeError extends Error
+{
+  constructor()
+  {
+    super("读取额度期间登录账户或工作区已变化。");
+  }
+}
+
+async function usesFileProfile(server: AppServer, profile: string | undefined, cwd: string)
+{
+  if (!profile || !server.codexHome) return false;
+  try
+  {
+    if (realpathSync(server.codexHome) !== profile) return false;
+    const { config } = await server.request("config/read", { cwd, includeLayers: false });
+    return config?.cli_auth_credentials_store === "file";
+  }
+  catch
+  {
+    return false;
+  }
+}
+
+export async function inspectQuota(options: AppServerOptions, watchSeconds = 0, profile?: string)
+{
   const server = await AppServer.connect(options);
-  const updates = recordQuotaUpdates(server);
-  try {
-    const account = await readAccount(server);
-    const initial = await readLimits(server).catch(error =>
+  const updates = watchSeconds ? recordQuotaUpdates(server) : undefined;
+  let accountChanged = false;
+  const stopWatchingAccount = server.subscribe(event =>
+  {
+    if (event.method === "account/updated" && event.params?.reason !== "workspaceRoutingReady") accountChanged = true;
+  });
+  try
+  {
+    const { account, userIdentified } = await readAccount(server);
+    if (account.type !== "chatgpt") return { account, snapshot: undefined };
+    const fileProfile = await usesFileProfile(server, profile, options.cwd);
+    const { snapshot: initial, usageIdentified } = await readLimits(server).catch(error =>
     {
-      if (account.type === "chatgpt" && error instanceof AppServerError && error.rateLimited)
+      if (!accountChanged && error instanceof AppServerError && error.rateLimited)
       {
         throw new ConfirmedQuotaLimitError("服务端报告额度限制。", { cause: error });
       }
       throw error;
     });
-    if (!watchSeconds) return { account, snapshot: initial };
+    if (accountChanged) throw new QuotaAccountChangeError();
+    if (!updates) return { account, snapshot: initial, identityConfirmed: usageIdentified || userIdentified, fileProfile };
     const watchMs = watchSeconds * 1000;
     await server.waitFor(delay(watchMs, undefined, { ref: false }), watchMs + 1000,
       () => new Error("等待额度通知超时。"));
     const followUp = await tryReadLimits(server);
+    if (accountChanged) throw new QuotaAccountChangeError();
     return { account, initial, followUp, notifications: updates.summary() };
-  } finally {
-    updates.stop();
+  }
+  finally
+  {
+    stopWatchingAccount();
+    updates?.stop();
     await server.close();
   }
 }
 
-function checkProbeLimits(snapshot: Awaited<ReturnType<typeof readLimits>>, model?: string): void {
-  const metered = snapshot.buckets.filter(bucket => bucket.limitId === "codex" || (model && bucket.normalModelSlug === model));
-  const relevant = metered.length ? metered : snapshot.buckets;
-  const remaining = relevant.flatMap(bucket => [bucket.primary?.remainingPercent, bucket.secondary?.remainingPercent])
-    .filter(percent => typeof percent === "number");
-  const blocked = relevant.some(bucket =>
-    bucket.spendControlReached === true || bucket.rateLimitReachedType);
-  if (snapshot.ordinaryUsageAllowed !== true || blocked || remaining.length === 0) {
-    throw new Error("额度快照显示当前无法探查，或缺少有效窗口数据。试验回合未启动。");
-  }
-  if (remaining.some(percent => percent <= 8)) {
+function checkProbeLimits(snapshot: Awaited<ReturnType<typeof readLimits>>["snapshot"], model?: string): void
+{
+  const budget = budgetFor(snapshot, { windowsMinutes: [300, 10_080] }, model ?? null, Date.now());
+  if (budget.stopReason === "threshold")
+  {
     throw new Error("相关额度窗口余量不超过 8%，保留剩余额度。试验回合未启动。");
+  }
+  if (budget.band === "unknown" || budget.band === "stop")
+  {
+    throw new Error("额度快照显示当前无法探查，或缺少有效窗口数据。试验回合未启动。");
   }
 }
 
@@ -118,14 +165,14 @@ async function runInitialProbe(options: AppServerOptions, requestedModel?: strin
   const server = await AppServer.connect(options);
   const updates = recordQuotaUpdates(server);
   try {
-    const account = await readAccount(server);
+    const { account } = await readAccount(server);
     if (account.type !== "chatgpt") throw new Error("线程探查需要 Codex 的 ChatGPT 登录。");
-    const before = await readLimits(server);
+    const { snapshot: before } = await readLimits(server);
     checkProbeLimits(before, requestedModel);
     const { thread, model } = await server.request("thread/start", {
       ...readOnly, cwd: options.cwd, ephemeral: false, model: requestedModel,
     });
-    checkProbeLimits(await readLimits(server), model);
+    checkProbeLimits((await readLimits(server)).snapshot, model);
     const turn = await runOneTurn(server, thread.id);
     if (turn.status !== "completed") {
       const reason = turn.error?.codexErrorInfo;

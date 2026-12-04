@@ -3,6 +3,7 @@ import { execFileSync, spawnSync } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import type { TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
@@ -47,7 +48,7 @@ test("state writers protect new and historical databases in existing custom dire
     patchQuotaSettings({ sevenDayPercent: 14 }, directory);
     assert.deepEqual(await saveWorkCheckpoint(progress, directory), receipt);
     assert.deepEqual(await loadWorkCheckpoint(receipt.checkpointId, directory), { ...progress, ...receipt });
-    assert.deepEqual(readQuotaSettings(directory), { enabled: true, fiveHourPercent: 12, sevenDayPercent: 14 });
+    assert.deepEqual(readQuotaSettings(directory), { enabled: true, fiveHourPercent: 12, sevenDayPercent: 14, autoResume: true });
     for (const file of [...files, `${stateFile}-wal`, `${stateFile}-shm`])
     {
       assert.equal(statSync(file).mode & 0o777, 0o600);
@@ -58,6 +59,21 @@ test("state writers protect new and historical databases in existing custom dire
     reopened.close();
     state.close();
   }
+});
+
+test("a legacy settings database preserves custom thresholds when automatic recovery is changed", t =>
+{
+  const directory = tempDirectory(t);
+  const database = new DatabaseSync(join(directory, "quota-settings.sqlite"));
+  database.exec(`CREATE TABLE quota_settings (
+    id INTEGER PRIMARY KEY, enabled INTEGER NOT NULL, five_hour INTEGER NOT NULL, seven_day INTEGER NOT NULL
+  ) STRICT;
+  INSERT INTO quota_settings VALUES (1, 0, 14, 23);`);
+  database.close();
+  assert.deepEqual(readQuotaSettings(directory), { enabled: false, fiveHourPercent: 14, sevenDayPercent: 23, autoResume: true });
+  assert.deepEqual(patchQuotaSettings({ autoResume: false }, directory),
+    { enabled: false, fiveHourPercent: 14, sevenDayPercent: 23, autoResume: false });
+  assert.equal(patchQuotaSettings({ fiveHourPercent: 9 }, directory).autoResume, false);
 });
 
 test("run rejects in-repository state paths before writing files", t =>

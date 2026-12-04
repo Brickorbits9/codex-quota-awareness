@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
+import { once } from "node:events";
 import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -47,8 +48,9 @@ function setup(t: TestContext, taskPlan = plan) {
   git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.test", "commit", "-qm", "base");
   let now = Date.now();
   const options = { now: () => now, command: { binary: process.execPath, args: [fixture, dir] }, pollMs: 50, graceMs: 110 };
-  const settings = (mode = "normal", short = 40, weekly = 90, user: string | null = "original-user", shortResetSeconds?: number) =>
-    writeFileSync(join(dir, "settings.json"), JSON.stringify({ mode, short, weekly, user, shortResetSeconds }));
+  const settings = (mode = "normal", short = 40, weekly = 90, user: string | null = "original-user", shortResetSeconds?: number,
+    workspace = "original-workspace") =>
+    writeFileSync(join(dir, "settings.json"), JSON.stringify({ mode, short, weekly, user, shortResetSeconds, workspace }));
   settings();
   const start = new State(stateDir);
   const task = start.create(repository(repo), taskPlan, now);
@@ -224,6 +226,11 @@ test("a previous release's unknown-quota interruption can reconcile without revi
   state.close();
   s.settings("network");
   s.forward(6000);
+  const blocked = await s.tick();
+  assert.equal(blocked?.phase, "running");
+  assert.equal(blocked?.checks.length, 0);
+  s.settings();
+  s.advanceToDue();
   const recovered = await s.tick();
   assert.equal(recovered?.phase, "ready");
   assert.equal(recovered?.checks[0]?.accepted, true);
@@ -283,6 +290,20 @@ test("an in-flight full quota reply cannot overwrite a newer low-quota notificat
   assert.equal(task?.budget?.remaining, 7);
   assert.equal(s.count("turn/steer"), 1);
   assert.equal(s.count("turn/interrupt"), 1);
+});
+
+test("a sparse notification from an expired quota window does not block the refreshed window", async t =>
+{
+  const s = setup(t);
+  s.options.pollMs = 250;
+  s.settings("refresh-race", 25, 90, "original-user", 3);
+  const running = s.tick();
+  for (let retry = 0; s.count("turn/start") === 0 && retry < 100; retry++) await delay(15);
+  assert.equal(s.count("turn/start"), 1);
+  s.forward(10_000);
+  assert.equal((await running)?.checks[0]?.accepted, true);
+  assert.ok(s.count("account/rateLimits/read") > 1);
+  assert.equal(s.count("turn/steer"), 0);
 });
 
 test("a low-quota notification during the final quota read blocks dispatch and allows confirmed recovery", async t => {
@@ -511,3 +532,142 @@ test("LaunchAgent XML quotes arguments for paths containing special characters",
   assert.match(xml, /&lt;codex&gt;/);
   assert.match(xml, /<string>serve<\/string>/);
 });
+
+test("disabled auto-recovery skips reads until a manual resume and waits again if still depleted", async t =>
+{
+  const s = setup(t);
+  patchQuotaSettings({ autoResume: false }, s.stateDir);
+  s.settings("normal", 4, 90, "original-user", 30);
+  const stopped = await s.tick();
+  assert.equal(stopped?.phase, "waiting_quota");
+  s.advanceToDue();
+  assert.equal(await s.tick(), undefined);
+  assert.equal(s.count("account/rateLimits/read"), 1);
+  s.settings("normal", 4, 90, "original-user", 120);
+  s.runCli("resume", s.task.id);
+  s.advanceToDue();
+  assert.equal((await s.tick())?.phase, "waiting_quota");
+  s.advanceToDue();
+  s.settings();
+  assert.equal(await s.tick(), undefined);
+  assert.equal(s.count("account/rateLimits/read"), 2);
+  assert.equal(s.count("turn/start"), 0);
+  s.runCli("resume", s.task.id);
+  s.advanceToDue();
+  assert.equal((await s.tick())?.checks[0]?.accepted, true);
+  assert.equal(s.count("turn/start"), 1);
+});
+
+test("worktree changes made during thread setup are retained and stop dispatch", async t =>
+{
+  const s = setup(t);
+  assert.equal((await s.tick())?.checks[0]?.accepted, true);
+  s.settings("worktree-drift");
+  const result = await s.tick();
+  const file = join(s.task.worktree, "manual.txt");
+  assert.equal(result?.phase, "needs_review");
+  assert.equal(result?.attempt, null);
+  assert.match(result!.reason, /派发前工作树已变化/);
+  assert.equal(readFileSync(file, "utf8"), "change during resume\n");
+  assert.equal(s.count("turn/start"), 1);
+});
+
+test("a missing prior checkpoint Git reference prevents automatic dispatch", async t =>
+{
+  const s = setup(t);
+  const first = await s.tick();
+  const check = first!.checks[0];
+  s.git("update-ref", "-d", check.ref);
+  const result = await s.tick();
+  assert.equal(result?.phase, "needs_review");
+  assert.match(result!.reason, /Git 引用丢失/);
+  assert.equal(s.count("turn/start"), 1);
+  assert.equal(readFileSync(join(s.task.worktree, "one.txt"), "utf8"), "one\n");
+});
+
+test("a checkpoint write failure preserves work and only reconciles the original turn", async t =>
+{
+  const s = setup(t);
+  s.settings("hold");
+  const running = s.tick();
+  for (let retry = 0; s.count("turn/start") === 0 && retry < 100; retry++) await delay(15);
+  assert.equal(s.count("turn/start"), 1);
+  const state = new State(s.stateDir, true);
+  const attempt = state.get(s.task.id)!.attempt!;
+  state.close();
+  const refDirectory = join(s.task.common, "refs", "quota-awareness", s.task.id);
+  mkdirSync(refDirectory, { recursive: true });
+  const lock = join(refDirectory, `${attempt.id}.lock`);
+  writeFileSync(lock, "");
+  s.runCli("pause", s.task.id);
+  const failed = await running;
+  assert.equal(failed?.phase, "needs_review");
+  assert.equal(failed?.attempt?.id, attempt.id);
+  assert.equal(failed?.checks.length, 0);
+  assert.equal(readFileSync(join(s.task.worktree, "one.txt"), "utf8"), "one\n");
+  rmSync(lock);
+  s.runCli("resume", s.task.id);
+  s.advanceToDue();
+  const recovered = await s.tick();
+  assert.equal(recovered?.checks.length, 1);
+  assert.equal(recovered?.checks[0].attempt, attempt.id);
+  assert.equal(s.count("turn/start"), 1);
+});
+
+test("the worker lock releases on forced process exit without redelivering the ambiguous attempt", { timeout: 10_000 }, async t =>
+{
+  const s = setup(t);
+  s.settings("hold");
+  const child = spawn(process.execPath, [cli, "tick", "--state-dir", s.stateDir], {
+    cwd: s.repo, stdio: "ignore", env: { ...process.env, QUOTA_CODEX_BIN: fixtureBinary, QUOTA_FIXTURE_DIR: s.dir },
+  });
+  t.after(() => { child.kill("SIGKILL"); });
+  const exit = once(child, "exit");
+  const artifact = join(s.task.worktree, "one.txt");
+  for (let retry = 0; !existsSync(artifact) && retry < 200; retry++) await delay(15);
+  assert.equal(s.count("turn/start"), 1);
+  assert.equal(readFileSync(artifact, "utf8"), "one\n");
+  assert.equal(await s.tick(), undefined);
+  assert.equal(child.kill("SIGKILL"), true);
+  assert.deepEqual(await exit, [null, "SIGKILL"]);
+  s.advanceToDue();
+  assert.equal((await s.tick())?.phase, "needs_review");
+  assert.equal(s.count("turn/start"), 1);
+  assert.equal(readFileSync(artifact, "utf8"), "one\n");
+});
+
+test("a changed workspace blocks dispatch for the same user without a quota read", async t =>
+{
+  const s = setup(t);
+  assert.equal((await s.tick())?.checks[0]?.accepted, true);
+  patchQuotaSettings({ enabled: false }, s.stateDir);
+  s.settings("normal", 40, 90, "original-user", undefined, "other-workspace");
+  const result = await s.tick();
+  assert.equal(result?.phase, "needs_review");
+  assert.match(result!.reason, /工作区已变更/);
+  assert.equal(s.count("account/rateLimits/read"), 1);
+  assert.equal(s.count("turn/start"), 1);
+});
+
+test("the original attempt will not reconcile against a different usage account", async t =>
+{
+  const s = setup(t);
+  s.settings("disconnect");
+  assert.equal((await s.tick())?.phase, "running");
+  s.advanceToDue();
+  s.settings("different-usage");
+  assert.equal((await s.tick())?.phase, "needs_review");
+  assert.equal(s.count("thread/read"), 0);
+  assert.equal(s.count("turn/start"), 1);
+});
+
+for (const mode of ["wrong-thread-cwd", "wrong-thread-policy"])
+{
+  test(`dispatch rejects incompatible effective thread scope (${mode})`, async t =>
+  {
+    const s = setup(t);
+    s.settings(mode);
+    assert.equal((await s.tick())?.phase, "needs_review");
+    assert.equal(s.count("turn/start"), 0);
+  });
+}

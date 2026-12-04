@@ -35,6 +35,17 @@ test("periodic snapshots retain verified partial work after an induced runtime f
   assert.equal(blind.resumed, 0);
   assert.equal(periodic.resumed, 1);
   assert(periodic.replayBudget < blind.replayBudget);
+
+  const manual = simulate(world, { ...POLICIES.periodicSave, manualRestartDelay: 6 }, "manual");
+  assert.equal(manual.events.find(event => event.event === "manual-handoff")?.readyAt, 11);
+  assert.equal(manual.events.filter(event => event.event === "start")[1].at, 11);
+  assert.equal(manual.resumed, periodic.resumed);
+  assert.equal(manual.replayBudget, periodic.replayBudget);
+  assert.equal(manual.manualWait, 5);
+
+  const costly = simulate(world, POLICIES.periodicSave, "costly", { ...CONFIG, checkpointCost: 4 });
+  assert.equal(costly.checkpointWrites, periodic.checkpointWrites);
+  assert.equal(costly.checkpointBudget, periodic.checkpointBudget * 4);
 });
 
 test("a paired world is deterministic and monitoring is charged time", () =>

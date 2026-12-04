@@ -1,12 +1,17 @@
+import { lstatSync, realpathSync } from "node:fs";
+import { homedir } from "node:os";
+import { dirname, join, resolve } from "node:path";
 import { budgetFor, recheckMs } from "./budget.ts";
 import type { Snapshot } from "./budget.ts";
-import { ConfirmedQuotaLimitError, inspectQuota } from "./probe.ts";
+import { ConfirmedQuotaLimitError, inspectQuota, QuotaAccountChangeError } from "./probe.ts";
+import { recordResearchEvent } from "./research-events.ts";
 import { defaultQuotaSettings, readQuotaSettings } from "./settings.ts";
 import type { QuotaSettings } from "./settings.ts";
+import { stateDirectory } from "./state.ts";
 import { costs } from "./task-plan.ts";
 
 export const workEfforts = ["low", "medium", "high"] as const;
-export const workStatuses = ["continue", "short", "checkpoint", "unavailable"] as const;
+export const workStatuses = ["continue", "short", "checkpoint", "unavailable", "rate_limited", "disabled"] as const;
 export type WorkEffort = typeof workEfforts[number];
 export type WorkStatus = typeof workStatuses[number];
 
@@ -16,6 +21,8 @@ const guidance: Record<WorkStatus, string> =
   short: "余量偏紧，可拆分成能独立验收的步骤并继续工作。仍有大量工作时按 recheckAt 复查。",
   checkpoint: "安全收尾，保存实际进度一次，汇报已完成事项、验证结果、接续步骤及检查点 ID 后暂停。恢复时核对产物与额度。",
   unavailable: "额度暂未确认，正常继续。仍有大量工作时按 recheckAt 复查。",
+  rate_limited: "服务端已限制用量。保存实际进度一次并暂停，汇报已完成事项、验证结果、接续步骤及检查点 ID。恢复时核对产物与额度。",
+  disabled: "按任务原有流程继续，跳过自动额度检查。",
 };
 
 function policyResult(status: WorkStatus, remainingPercent: number | null, reason: string, recheck: number,
@@ -39,13 +46,12 @@ const healthyCacheMs = 45_000;
 
 function unknownPolicy(now: number, reason: string)
 {
-  return { ...policyResult("continue", null, reason, now + failureBackoffMs, null), guidance: guidance.unavailable };
+  return policyResult("unavailable", null, reason, now + failureBackoffMs, null);
 }
 
-function inactivePolicy(now: number)
+function inactivePolicy(now: number, reason = "额度感知已关闭")
 {
-  return { ...policyResult("continue", null, "额度感知已关闭", now + normalRecheckMs, null),
-    guidance: "额度感知已关闭。按任务原有流程继续。" };
+  return policyResult("disabled", null, reason, now + normalRecheckMs, null);
 }
 
 export function evaluateQuotaPolicy(snapshot: Snapshot, effort: WorkEffort, now = Date.now(), settings: QuotaSettings = defaultQuotaSettings)
@@ -53,7 +59,10 @@ export function evaluateQuotaPolicy(snapshot: Snapshot, effort: WorkEffort, now 
   if (!settings.enabled) return inactivePolicy(now);
   const budget = budgetFor(snapshot, { windowsMinutes: [300, 10_080] }, null, now, settings);
   const { remaining, spendable, nextCheck, reason, resetAt } = budget;
-  if (budget.band === "stop") return policyResult("checkpoint", remaining, reason, nextCheck, snapshot, resetAt);
+  if (budget.band === "stop")
+  {
+    return policyResult(budget.stopReason === "service" ? "rate_limited" : "checkpoint", remaining, reason, nextCheck, snapshot, resetAt);
+  }
   if (budget.band === "unknown" || remaining === null || spendable === undefined)
   {
     return unknownPolicy(now, reason);
@@ -66,20 +75,54 @@ export function evaluateQuotaPolicy(snapshot: Snapshot, effort: WorkEffort, now 
 }
 
 type PolicyResult = ReturnType<typeof evaluateQuotaPolicy>;
-type Observation = { snapshot: Snapshot; at: number } | { reason: string; limited: boolean; at: number };
+type Observation = { snapshot: Snapshot; fileProfile: boolean; at: number } | { reason: string; limited: boolean; at: number };
+type Profile = { path: string; stamp: string };
+type CacheRecord = { result: PolicyResult; until: number };
+type ReadPath = "live" | "cache" | "cooldown" | "coalesced";
 const pending = new Map<string, Promise<Observation>>();
-let cached: { source: string; result: PolicyResult; until: number } | undefined;
+const cache = new Map<string, CacheRecord>();
 
-async function observeQuota(cwd: string, timeoutMs: number): Promise<Observation>
+function fileStamp(path: string)
+{
+  const file = lstatSync(path, { bigint: true, throwIfNoEntry: false });
+  if (file && !file.isFile()) throw new Error("无法核对额度读取范围。");
+  return file && [file.dev, file.ino, file.size, file.mtimeNs, file.ctimeNs].join(":");
+}
+
+function fileProfile(cwd: string): Profile | undefined
 {
   try
   {
-    const { account, snapshot } = await inspectQuota({
-      cwd, signal: AbortSignal.timeout(timeoutMs), runtimeTimeoutMs: timeoutMs,
-    });
+    if (process.env.OPENAI_IDENTITY_TOKEN_FILE || process.env.OPENAI_IDENTITY_TOKEN) return undefined;
+    const path = realpathSync(process.env.CODEX_HOME || join(homedir(), ".codex"));
+    const auth = fileStamp(join(path, "auth.json"));
+    if (!auth) return undefined;
+    const files = [auth, fileStamp(join(path, "config.toml")), fileStamp(join(path, "requirements.toml"))];
+    for (let project = cwd; ; project = dirname(project))
+    {
+      files.push(fileStamp(join(project, ".codex", "config.toml")));
+      if (dirname(project) === project) break;
+    }
+    return { path, stamp: JSON.stringify(files) };
+  }
+  catch
+  {
+    return undefined;
+  }
+}
+
+async function observeQuota(cwd: string, timeoutMs: number, profile?: Profile): Promise<Observation>
+{
+  const signal = AbortSignal.timeout(timeoutMs);
+  try
+  {
+    const { account, snapshot, identityConfirmed, fileProfile } = await inspectQuota({
+      cwd, signal, runtimeTimeoutMs: timeoutMs,
+    }, 0, profile?.path);
     const at = Date.now();
     if (account.type !== "chatgpt") return { reason: "额度需要连接已登录 ChatGPT 的 Codex", limited: false, at };
-    if (snapshot) return { snapshot, at };
+    if (snapshot && identityConfirmed) return { snapshot, fileProfile: fileProfile === true, at };
+    if (snapshot) return { reason: "当前额度缺少可核对的账户标识", limited: false, at };
     return { reason: "当前没有可用的额度快照", limited: false, at };
   }
   catch (error)
@@ -88,65 +131,108 @@ async function observeQuota(cwd: string, timeoutMs: number): Promise<Observation
     {
       return { reason: error.message, limited: true, at: Date.now() };
     }
-    return { reason: "当前无法确认实时额度", limited: false, at: Date.now() };
+    const reason = signal.aborted ? "额度读取超时"
+      : error instanceof QuotaAccountChangeError ? error.message
+      : "当前无法确认实时额度";
+    return { reason, limited: false, at: Date.now() };
   }
 }
 
-export async function readQuotaPolicy(effort: WorkEffort = "low", { cwd = process.cwd(), timeoutMs = 7000, directory, force = false }:
-  { cwd?: string; timeoutMs?: number; directory?: string; force?: boolean } = {})
+function cacheResult(source: string, result: PolicyResult, until: number)
 {
+  cache.delete(source);
+  cache.set(source, { result, until });
+  if (cache.size > 16) cache.delete(cache.keys().next().value!);
+}
+
+async function readDecision(effort: WorkEffort, cwd: string, timeoutMs: number, directory: string, force: boolean, bypass: boolean)
+{
+  const started = performance.now();
+  const finish = (result: PolicyResult, path?: ReadPath) =>
+  {
+    if (path)
+    {
+      const outcome = result.status === "unavailable" ? "unavailable" : result.status === "rate_limited" ? "rate_limited" : "ok";
+      recordResearchEvent(directory, { type: "quota_read", path, outcome, elapsedMs: Math.round(performance.now() - started) });
+    }
+    recordResearchEvent(directory, { type: "quota_decision", status: result.status, effort });
+    return result;
+  };
+  if (bypass) return finish(inactivePolicy(Date.now(), "当前任务已绕过额度监管"));
   try
   {
     const settings = readQuotaSettings(directory);
     const now = Date.now();
     if (!settings.enabled)
     {
-      cached = undefined;
-      return inactivePolicy(now);
+      cache.clear();
+      return finish(inactivePolicy(now));
     }
-    const source = JSON.stringify([cwd, directory, process.env.QUOTA_STATE_DIR, process.env.QUOTA_CODEX_BIN]);
-    if (!force && cached?.source === source && now < cached.until)
+    const profile = fileProfile(cwd);
+    const source = JSON.stringify([cwd, directory, process.env.QUOTA_CODEX_BIN, process.env.PATH,
+      profile?.path ?? process.env.CODEX_HOME, profile?.stamp]);
+    const cached = cache.get(source);
+    if (!force && cached && now < cached.until)
     {
-      if (!cached.result.snapshot) return cached.result;
+      if (!cached.result.snapshot) return finish(cached.result, "cooldown");
       const result = evaluateQuotaPolicy(cached.result.snapshot, effort, now, settings);
-      if (result.remainingPercent !== null && result.status !== "checkpoint")
+      if (result.status === "continue" || result.status === "short")
       {
-        return { ...result, recheckAt: cached.result.recheckAt };
+        return finish({ ...result, recheckAt: cached.result.recheckAt }, "cache");
       }
     }
     let request = pending.get(source);
+    const readPath = request ? "coalesced" : "live";
     if (!request)
     {
-      request = observeQuota(cwd, timeoutMs).finally(() => pending.delete(source));
+      request = observeQuota(cwd, timeoutMs, profile).finally(() => pending.delete(source));
       pending.set(source, request);
     }
     const observation = await request;
+    const checkedAt = observation.at;
     const latest = readQuotaSettings(directory);
     if (!latest.enabled)
     {
-      cached = undefined;
-      return inactivePolicy(Date.now());
+      cache.delete(source);
+      return finish(inactivePolicy(checkedAt), readPath);
     }
-    const { at } = observation;
+    const currentProfile = fileProfile(cwd);
+    if (profile?.path !== currentProfile?.path || profile?.stamp !== currentProfile?.stamp)
+    {
+      cache.delete(source);
+      return finish(unknownPolicy(checkedAt, "额度读取期间登录范围已变化"), readPath);
+    }
+    cache.delete(source);
     if ("limited" in observation && observation.limited)
     {
-      cached = undefined;
-      return { ...policyResult("checkpoint", null, observation.reason, at + recheckMs, null),
-        observedAt: new Date(at).toISOString() };
+      return finish({ ...policyResult("rate_limited", null, observation.reason, checkedAt + recheckMs, null),
+        observedAt: new Date(observation.at).toISOString() }, readPath);
     }
     const baseline = "snapshot" in observation
-      ? evaluateQuotaPolicy(observation.snapshot, "low", at, latest)
-      : unknownPolicy(at, observation.reason);
-    cached = baseline.status === "continue"
-      ? { source, result: baseline, until: observation.at + (baseline.snapshot ? healthyCacheMs : failureBackoffMs) }
-      : undefined;
-    return baseline.snapshot && effort !== "low"
-      ? evaluateQuotaPolicy(baseline.snapshot, effort, observation.at, latest)
-      : baseline;
+      ? evaluateQuotaPolicy(observation.snapshot, "low", checkedAt, latest)
+      : unknownPolicy(checkedAt, observation.reason);
+    if (baseline.status === "unavailable")
+    {
+      cacheResult(source, baseline, checkedAt + failureBackoffMs);
+    }
+    else if (baseline.status === "continue" && "snapshot" in observation && observation.fileProfile && profile)
+    {
+      cacheResult(source, baseline, checkedAt + healthyCacheMs);
+    }
+    const decision = baseline.snapshot && effort !== "low"
+      ? evaluateQuotaPolicy(baseline.snapshot, effort, checkedAt, latest) : baseline;
+    return finish(decision, readPath);
   }
   catch
   {
-    cached = undefined;
-    return unknownPolicy(Date.now(), "当前无法读取额度设置");
+    cache.clear();
+    return finish(unknownPolicy(Date.now(), "当前无法读取额度设置"));
   }
+}
+
+export async function readQuotaPolicy(effort: WorkEffort = "low",
+  { cwd = process.cwd(), timeoutMs = 7000, directory = stateDirectory(), force = false, bypass = false }:
+  { cwd?: string; timeoutMs?: number; directory?: string; force?: boolean; bypass?: boolean } = {})
+{
+  return readDecision(effort, resolve(cwd), timeoutMs, directory, force, bypass);
 }

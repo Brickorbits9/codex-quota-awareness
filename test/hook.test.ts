@@ -61,9 +61,13 @@ test("the deadline hook keeps the existing managed worker decisions without a se
     mkdirSync(worktree, { recursive: true });
     state.update(task.id, active =>
     {
-      active.phase = "closing";
+      active.phase = "running";
       active.thread = s.sessionId;
       active.attempt = { id: "attempt", step: plan.steps[0].id, turnId: "turn-one", verifyStarted: false };
+    });
+    state.update(task.id, active =>
+    {
+      active.phase = "closing";
     });
   }
   finally
@@ -76,6 +80,7 @@ test("the deadline hook keeps the existing managed worker decisions without a se
   assert.match(initial.additionalContext, /受额度调度。当前步骤/);
   const blocked = JSON.parse(s.run("PreToolUse", { cwd: worktree, tool_input: { command: "npm ci" } }));
   assert.equal(blocked.hookSpecificOutput.permissionDecision, "deny");
+  assert.equal(s.run("PreToolUse", { cwd: worktree, turn_id: "later-turn", tool_input: { command: "npm ci" } }), "");
   assert.equal(s.run("PostToolUse", { cwd: worktree }), "");
   patchQuotaSettings({ enabled: false }, s.directory);
   assert.equal(s.run("UserPromptSubmit", { cwd: worktree }), "");

@@ -56,16 +56,16 @@ test("open browser panels and a separate Desktop MCP process preserve concurrent
 
   const browserDefaults = await settingsRequest(first.url);
   assert.equal(browserDefaults.status, 200);
-  assert.deepEqual(await browserDefaults.json(), { enabled: true, fiveHourPercent: 8, sevenDayPercent: 8 });
+  assert.deepEqual(await browserDefaults.json(), { enabled: true, fiveHourPercent: 8, sevenDayPercent: 8, autoResume: true });
   const client = await connect();
   const nativeDefaults = await client.callTool({ name: "read_native_quota_settings" });
   assert.notEqual(nativeDefaults.isError, true);
-  assert.partialDeepStrictEqual(nativeDefaults.structuredContent, { values: { enabled: true, fiveHourPercent: 8, sevenDayPercent: 8 } });
+  assert.partialDeepStrictEqual(nativeDefaults.structuredContent, { values: { enabled: true, fiveHourPercent: 8, sevenDayPercent: 8, autoResume: true } });
   await assert.rejects(access(directory), { code: "ENOENT" });
 
   const [fiveHour, nativeUpdate, enabled] = await Promise.all([
     settingsRequest(first.url, { fiveHourPercent: 0 }),
-    client.callTool({ name: "update_native_quota_settings", arguments: { set: { sevenDayPercent: 100 } } }),
+    client.callTool({ name: "update_native_quota_settings", arguments: { set: { sevenDayPercent: 100, autoResume: false } } }),
     settingsRequest(second.url, { enabled: false }),
   ]);
   assert.equal(fiveHour.status, 200);
@@ -73,7 +73,7 @@ test("open browser panels and a separate Desktop MCP process preserve concurrent
   assert.notEqual(nativeUpdate.isError, true);
   assert.equal((await settingsRequest(second.url, { fiveHourPercent: 101 })).status, 422);
 
-  const expected = { enabled: false, fiveHourPercent: 0, sevenDayPercent: 100 };
+  const expected = { enabled: false, fiveHourPercent: 0, sevenDayPercent: 100, autoResume: false };
   for (const panel of [first, second])
   {
     const result = await settingsRequest(panel.url);

@@ -46,7 +46,8 @@ function managedOutput(active: Task, input: HookInput)
       `受额度调度。当前步骤 ${step?.id ?? "未知"}，保留工作树。余量 ${remaining ?? "未知"}${remaining != null ? "%" : ""}，档位 ${active.budget?.band ?? "unknown"}。请按回合任务及收尾指令交付。`);
   }
   const command = input.tool_input?.command ?? input.tool_input?.cmd;
-  if (input.hook_event_name === "PreToolUse" && active.phase === "closing" && typeof command === "string" &&
+  if (input.hook_event_name === "PreToolUse" && active.phase === "closing" &&
+      typeof input.turn_id === "string" && input.turn_id === active.attempt?.turnId && typeof command === "string" &&
       /\b(npm|pnpm|yarn|bun)\s+(?:ci|install|add|run\s+build)\b|\b(cargo|gradle)\s+build\b/.test(command))
   {
     return { hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "deny",

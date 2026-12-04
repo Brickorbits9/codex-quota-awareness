@@ -5,11 +5,12 @@ const scenario = process.argv[2];
 const historyFile = "fixture-thread.json";
 const thread = { id: "probe-thread" };
 const turn = { id: "probe-turn", status: "completed", items: [{ type: "agentMessage", text: "QUOTA_PROBE_OK" }] };
+const nowSeconds = Math.floor(Date.now() / 1000);
 const bucket = {
   limitId: "codex",
   planType: "plus",
-  primary: { usedPercent: 50, windowDurationMins: 300, resetsAt: 1_790_000_000 },
-  secondary: { usedPercent: scenario === "low" ? 93 : 10, windowDurationMins: 10_080, resetsAt: 1_790_604_800 },
+  primary: { usedPercent: 50, windowDurationMins: 300, resetsAt: nowSeconds + (scenario === "expired" ? -1 : 10_000) },
+  secondary: { usedPercent: scenario === "low" ? 93 : 10, windowDurationMins: 10_080, resetsAt: nowSeconds + 400_000 },
 };
 const write = message => process.stdout.write(JSON.stringify(message) + "\n");
 const notify = (method, params) => write({ method, params });
@@ -50,7 +51,7 @@ for await (const line of createInterface({ input: process.stdin })) {
       break;
     }
     case "thread/start":
-      if (["blocked", "low", "unknown", "watch"].includes(scenario) || params.ephemeral !== false ||
+      if (["blocked", "low", "unknown", "watch", "expired"].includes(scenario) || params.ephemeral !== false ||
           params.sandbox !== "read-only" || params.approvalPolicy !== "never") throw new Error("Unexpected thread start");
       reply({ thread, model: params.model ?? "fixture-model" });
       break;

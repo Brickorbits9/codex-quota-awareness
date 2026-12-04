@@ -2,9 +2,9 @@ import assert from "node:assert/strict";
 import { adaptiveInterval, canReachBoundary, chooseJob, forecastRate, nextBoundary, observationRates } from "./policy.mjs";
 import { CONFIG } from "./worlds.mjs";
 
-export function simulate(world, policy, name)
+export function simulate(world, policy, name, config = CONFIG)
 {
-  const { deadline, horizon, checkpointCost, resumeCost, reserve, fixedThreshold, pollEvery } = CONFIG;
+  const { deadline, horizon, checkpointCost, resumeCost, reserve, fixedThreshold, pollEvery, checkpointEvery } = config;
   const { jobs, windows, drops, failedReads, crashes, writeFaults } = world;
   const balance = windows.map(window => window.initial);
   const horizonCapacity = windows.map(window => window.initial + Math.floor((horizon - 1) / window.period) * window.capacity);
@@ -27,6 +27,8 @@ export function simulate(world, policy, name)
   let finish = null;
   let lastReset = null;
   let postWait = false;
+  let handoffReadyAt = 0;
+  let manualWait = 0;
 
   function consume(amount)
   {
@@ -45,6 +47,11 @@ export function simulate(world, policy, name)
     {
       counts.lostProgress += Math.max(0, active.progress - (policy.resume ? saved.get(active.job.id) ?? 0 : 0));
       eventsAt(clock, reason, { job: active.job.id, progress: active.progress });
+      if (policy.manualRestartDelay)
+      {
+        handoffReadyAt = clock + policy.manualRestartDelay;
+        eventsAt(clock, "manual-handoff", { readyAt: handoffReadyAt, reason });
+      }
       active = undefined;
     }
   }
@@ -174,13 +181,20 @@ export function simulate(world, policy, name)
       else
       {
         active.saving = false;
-        active.nextSaveProgress = active.progress + CONFIG.checkpointEvery;
+        active.nextSaveProgress = active.progress + checkpointEvery;
       }
       continue;
     }
 
     if (!active)
     {
+      if (clock < handoffReadyAt)
+      {
+        manualWait++;
+        counts.wait++;
+        postWait = true;
+        continue;
+      }
       const ready = jobs.filter(job => !accepted.has(job.id) && job.requires.every(dependency => accepted.has(dependency)));
       const affordable = job => canFund(job, policy.resume ? saved.get(job.id) ?? 0 : 0, clock);
       const chosen = atThreshold ? undefined : (policy.schedule
@@ -202,7 +216,7 @@ export function simulate(world, policy, name)
         continue;
       }
       const progress = policy.resume ? saved.get(chosen.id) ?? 0 : 0;
-      active = { job: chosen, progress, saving: false, nextSaveProgress: progress + CONFIG.checkpointEvery };
+      active = { job: chosen, progress, saving: false, nextSaveProgress: progress + checkpointEvery };
       attempts.set(chosen.id, amount + 1);
       if (lastReset !== null)
       {
@@ -262,5 +276,5 @@ export function simulate(world, policy, name)
   assert(balance.every(left => left >= 0) && counts.usefulBudget <= counts.used);
   return { workload: world.workload, regime: world.regime, seed: world.seed, policy: name, weight, onTimeWeight,
     acceptedWeight, jobs: jobs.length, accepted: accepted.size, horizonCapacity, finish,
-    censoredRefreshWaits: Number(lastReset !== null), ...counts, events };
+    censoredRefreshWaits: Number(lastReset !== null), ...counts, ...(policy.manualRestartDelay ? { manualWait } : {}), events };
 }

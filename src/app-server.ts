@@ -7,6 +7,7 @@ import type { InitializeResponse } from "../.generated/InitializeResponse.ts";
 import type { ServerNotification } from "../.generated/ServerNotification.ts";
 import type { GetAccountRateLimitsResponse } from "../.generated/v2/GetAccountRateLimitsResponse.ts";
 import type { GetAccountResponse } from "../.generated/v2/GetAccountResponse.ts";
+import type { ConfigReadResponse } from "../.generated/v2/ConfigReadResponse.ts";
 import type { ThreadResumeResponse } from "../.generated/v2/ThreadResumeResponse.ts";
 import type { ThreadReadResponse } from "../.generated/v2/ThreadReadResponse.ts";
 import type { ThreadStartResponse } from "../.generated/v2/ThreadStartResponse.ts";
@@ -20,6 +21,7 @@ type Responses = {
   initialize: InitializeResponse;
   "account/read": GetAccountResponse;
   "account/rateLimits/read": GetAccountRateLimitsResponse;
+  "config/read": ConfigReadResponse;
   "thread/start": ThreadStartResponse;
   "thread/read": ThreadReadResponse;
   "thread/resume": ThreadResumeResponse;
@@ -58,6 +60,8 @@ export type AppServerOptions = {
   onServerRequest?: (method: string) => void;
 };
 
+const quotaErrorCodes = new Set(["usageLimitExceeded", "rateLimitExceeded"]);
+
 export class AppServerError extends Error {
   readonly method: Method;
   readonly rateLimited: boolean;
@@ -67,8 +71,8 @@ export class AppServerError extends Error {
     const detail = diagnostic(reason);
     super(`${method} 失败（JSON-RPC ${error.code ?? "未知错误"}）${detail ? `，${detail}` : ""}。`);
     this.method = method;
-    this.rateLimited = ["usageLimitExceeded", "rateLimitExceeded"].includes(String(error.data?.codexErrorInfo)) ||
-      /\busageLimitExceeded\b|\brateLimitExceeded\b/.test(reason);
+    const errorInfo = error.data?.codexErrorInfo;
+    this.rateLimited = typeof errorInfo === "string" ? quotaErrorCodes.has(errorInfo) : quotaErrorCodes.has(reason.trim());
   }
 }
 
@@ -81,6 +85,12 @@ export class AppServer {
   private sequence = 0;
   private failure: Error | undefined;
   private stderr = "";
+  private home: string | null = null;
+
+  get codexHome(): string | null
+  {
+    return this.home;
+  }
 
   private constructor({ cwd, signal, runtimeTimeoutMs, onServerRequest, command }: AppServerOptions) {
     this.onServerRequest = onServerRequest;
@@ -113,10 +123,11 @@ export class AppServer {
   static async connect(options: AppServerOptions): Promise<AppServer> {
     const server = new AppServer(options);
     try {
-      await server.request("initialize", {
+      const initialized = await server.request("initialize", {
         clientInfo: { name: "quota_awareness_probe", title: "Quota Awareness", version: "0.1.0" },
         capabilities: null,
       });
+      server.home = typeof initialized?.codexHome === "string" ? initialized.codexHome : null;
       server.send({ method: "initialized" });
       return server;
     } catch (error) {
@@ -153,7 +164,18 @@ export class AppServer {
         this.onServerRequest?.(message.method);
         return;
       }
-      for (const listener of this.listeners) listener(message as ServerNotification);
+      for (const listener of this.listeners)
+      {
+        try
+        {
+          listener(message as ServerNotification);
+        }
+        catch
+        {
+          this.fail(new Error("App Server 通知与当前协议不兼容。"));
+          return;
+        }
+      }
       return;
     }
     if (typeof message.id !== "number") return;

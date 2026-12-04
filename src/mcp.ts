@@ -4,7 +4,7 @@ import { inspectQuota } from "./probe.ts";
 import { readQuotaPolicy, workEfforts, workStatuses } from "./quota-policy.ts";
 import { patchQuotaSettings, quotaSettings, quotaSettingsPatch, readQuotaSettings } from "./settings.ts";
 import { settingsHtml, settingsLogo } from "./settings-view.ts";
-import { checkpointReceipt, loadWorkCheckpoint, saveWorkCheckpoint, workCheckpoint, workCheckpointInput } from "./work-checkpoint.ts";
+import { checkpointReceipt, loadWorkCheckpoint, saveWorkCheckpoint, WorkCheckpointError, workCheckpoint, workCheckpointInput } from "./work-checkpoint.ts";
 
 const quotaWindow = z.object(
 {
@@ -59,6 +59,7 @@ const percentField = z.object(
 {
   title: z.string(), type: z.literal("integer"), minimum: z.literal(0), maximum: z.literal(100), multipleOf: z.literal(1),
 });
+const switchField = z.object({ type: z.literal("boolean"), title: z.string(), description: z.string() });
 const nativeReadSchema = z.object(
 {
   schema: z.object(
@@ -66,7 +67,8 @@ const nativeReadSchema = z.object(
     type: z.literal("object"),
     properties: z.object(
     {
-      enabled: z.object({ type: z.literal("boolean"), title: z.string(), description: z.string() }),
+      enabled: switchField,
+      autoResume: switchField,
       fiveHourPercent: percentField,
       sevenDayPercent: percentField,
     }),
@@ -96,6 +98,11 @@ function nativeSettingsView(locale: unknown)
     },
     fiveHourPercent: { ...range, title: chinese ? "五小时暂停阈值 (%)" : "5-hour pause threshold (%)" },
     sevenDayPercent: { ...range, title: chinese ? "七天暂停阈值 (%)" : "7-day pause threshold (%)" },
+    autoResume: {
+      type: "boolean" as const,
+      title: chinese ? "自动恢复本地任务" : "Automatically resume local tasks",
+      description: chinese ? "允许调度器在额度恢复后继续已登记的本地任务。" : "Allows the scheduler to resume queued local tasks after quota recovers.",
+    },
   };
   const items = Object.keys(properties).map(property => ({ kind: "property" as const, property }));
   return {
@@ -199,25 +206,25 @@ export function createQuotaMcpServer(mode: "full" | "compat" | "settings" = "ful
   const server = new McpServer(
   {
     name: "quota-awareness",
-    version: "0.8.0-rc.1",
+    version: "0.8.0-rc.2",
     icons: [{ src: settingsLogo, mimeType: "image/png", sizes: ["512x512"] }],
   },
   {
     capabilities: mode === "compat" ? {} : { experimental: { "openai/settings": structuredSettings } },
-    instructions: mode === "settings" ? undefined : "Use quota tools only for clearly long-running work or an explicit quota request. Skip ordinary, short and single-deliverable tasks. On a long task, check once and honor recheckAt while significant work remains. Continue on unknown quota, errors, or short. Pause only on a fresh confirmed limit or explicit user request. Save real progress once before pausing. On resumption, load the original checkpoint, verify the artifacts, and check once if enabled. resumeAfter is a confirmed reset estimate. Work checkpoints do not schedule a wake-up. Respect the user's off setting.",
+    instructions: mode === "settings" ? undefined : "Use quota tools only for clearly long-running work or an explicit quota request. Skip ordinary, short and single-deliverable tasks. On a long task, check once and honor recheckAt while significant work remains. Continue on unavailable, disabled, short, or tool errors. Save real progress once and pause on checkpoint, rate_limited, or an explicit user request. On resumption load the original checkpoint, verify the artifacts, and check once if enabled. resumeAfter is a reset estimate when provided. Work checkpoints store progress. Respect the user's off or bypass setting.",
   });
   registerSettings(server, mode);
   if (mode === "settings") return server;
   server.registerTool("check_work_budget",
   {
     title: "Check the budget for the next work step",
-    description: "For clearly long-running work only, or explicit quota requests. Check once and honor recheckAt; skip ordinary tasks. Unknown quota and short are non-blocking. Only a fresh confirmed checkpoint warrants a quota-driven pause. The reading may be cached; force is reserved for explicit diagnostics. Keep quota internal.",
-    inputSchema: z.object({ effort: z.enum(workEfforts), force: z.boolean().optional() }).strict(),
+    description: "For clearly long-running work or explicit quota requests. Check once and honor recheckAt. Continue on unavailable, disabled, or short. Save progress and pause on checkpoint or rate_limited. Use force for explicit diagnostics and bypass for a task the user has excluded from supervision. Keep quota internal.",
+    inputSchema: z.object({ effort: z.enum(workEfforts), force: z.boolean().optional(), bypass: z.boolean().optional() }).strict(),
     outputSchema: workBudget,
     annotations: readOnly,
-  }, async ({ effort, force }) =>
+  }, async ({ effort, force, bypass }) =>
   {
-    return toolResult(workBudget.parse(await readQuotaPolicy(effort, { force })));
+    return toolResult(workBudget.parse(await readQuotaPolicy(effort, { force, bypass })));
   });
 
   server.registerTool("save_work_checkpoint",
@@ -252,9 +259,14 @@ export function createQuotaMcpServer(mode: "full" | "compat" | "settings" = "ful
     {
       return toolResult(await loadWorkCheckpoint(checkpointId));
     }
-    catch
+    catch (error)
     {
-      return quotaError("当前服务找不到这个检查点。请使用原会话交接中的 ID。");
+      if (error instanceof WorkCheckpointError)
+      {
+        if (error.code === "not_found") return quotaError("当前服务找不到这个检查点。请使用原会话交接中的 ID。");
+        if (error.code === "corrupt") return quotaError("检查点未通过完整性校验，请核对实际产物与原会话。");
+      }
+      return quotaError("暂时无法读取检查点，请先核对本机状态目录。");
     }
   });
 
@@ -269,10 +281,6 @@ export function createQuotaMcpServer(mode: "full" | "compat" | "settings" = "ful
   {
     try
     {
-      if (!readQuotaSettings().enabled)
-      {
-        return quotaError("额度感知已关闭。");
-      }
       const { account, snapshot } = await inspectQuota({ cwd: process.cwd() });
       if (account.type !== "chatgpt")
       {

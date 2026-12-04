@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { cpSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
@@ -61,4 +62,15 @@ test("installing an upgrade preserves disabled Codex registrations and refreshes
   const output = execFileSync("/bin/sh", ["-c", hook.hooks.UserPromptSubmit[0].hooks[0].command], { encoding: "utf8" });
   assert.deepEqual(JSON.parse(output), ["hook-context", "--state-dir", state]);
   assert.deepEqual(readdirSync(cache).sort(), ["0.0.1", version].sort());
+
+  const tarball = join(directory, "release.tgz");
+  const npmCalls = join(directory, "npm.calls");
+  writeFileSync(tarball, "candidate package");
+  writeFileSync(join(commands, "npm"), '#!/bin/sh\nfor arg do archive="$arg"; done\ncp "$archive" "$QUOTA_TEST_NPM_CALLS"\n', { mode: 0o700 });
+  const verify = [installer, "--prefix", prefix, "--mcp-only", "--preserve-disabled", "--tarball", tarball, "--sha256"];
+  const digest = createHash("sha256").update(readFileSync(tarball)).digest("hex");
+  assert.throws(() => execFileSync(process.execPath, [...verify, "0".repeat(64)], { env, stdio: "pipe" }),
+    /SHA-256 校验失败/);
+  execFileSync(process.execPath, [...verify, digest], { env: { ...env, QUOTA_TEST_NPM_CALLS: npmCalls } });
+  assert.equal(readFileSync(npmCalls, "utf8"), readFileSync(tarball, "utf8"));
 });

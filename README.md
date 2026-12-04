@@ -1,6 +1,6 @@
 # 额度感知插件
 
-**v0.8.0-rc.1 本地发布候选** · Desktop 扩展已注册，实际显示由桌面客户端版本、当前模式及插件连接决定。
+**v0.8.0-rc.2 发布候选** · 公开预览版见 [GitHub Releases](https://github.com/Brickorbits9/codex-quota-awareness/releases)。
 
 额度感知插件为 Codex 和 ChatGPT Work 的长任务读取实时用量。额度监管面向明确的长任务。额度未知时继续，可信读数达到暂停阈值或服务端确认限额时，保存进度、汇报并停下。续做时读取检查点，核对现有产物和额度，再接上原任务。
 
@@ -25,14 +25,16 @@ node scripts/install.mjs
 
 - 默认安装在 `~/.local`。终端找不到命令时，可直接运行 `~/.local/bin/quota-awareness settings`，或把 `~/.local/bin` 加入 `PATH`。指定 `--prefix <绝对路径>` 时，使用对应的 `bin` 目录。
 - 安装脚本会从 `PATH` 查找 Codex，在 macOS 上也能找到 ChatGPT 桌面应用附带的 CLI。可用 `QUOTA_CODEX_BIN` 指定路径。
-- 使用预构建发布包时，从本版本源码目录运行 `node scripts/install.mjs --tarball /绝对路径/codex-quota-awareness-0.8.0-rc.1.tgz`。只需独立 MCP 时，附加 `--mcp-only`。
-- 手头只有发布包时，可先解压，再从解压目录运行同一安装器。示例中的路径指向下载的安装包。
+- 从本版本可信源码目录使用 `--tarball` 安装预构建包。可用 `--sha256` 指定随发布提供的可信摘要，只安装独立 MCP 可用 `--mcp-only`。
+- 手头只有发布包时，先将 `digest` 设为可信发布记录中的 SHA-256，再核验安装包并解压。
 
   ```sh
-  package=/绝对路径/codex-quota-awareness-0.8.0-rc.1.tgz
+  package=/绝对路径/codex-quota-awareness-0.8.0-rc.2.tgz
+  digest=在此填入发布记录中的64位SHA256
   staging=$(mktemp -d)
-  tar -xzf "$package" -C "$staging"
-  node "$staging/package/scripts/install.mjs" --tarball "$package"
+  printf '%s  %s\n' "$digest" "$package" | shasum -a 256 -c - &&
+    tar -xzf "$package" -C "$staging" &&
+    node "$staging/package/scripts/install.mjs" --tarball "$package" --sha256 "$digest"
   ```
 
 - 从旧版升级时，附加 `--preserve-disabled`，沿用 Codex 插件和独立 MCP 的开关。重开客户端后重新加载插件和工具。安装器沿用原设置及检查点。
@@ -40,9 +42,11 @@ node scripts/install.mjs
 
 ## 设置暂停阈值
 
-桌面客户端显示扩展时，可从侧栏点 **额度感知**，或从当前会话的内容标签打开。插件详情页可以直接调整原生设置，也可以在其中打开完整面板。这些入口由客户端直接请求设置工具，无需发送消息。入口所在区域、原生表单样式和首次引导的显示由客户端管理。 [桌面扩展协议](https://github.com/openai/mcp-extensions/blob/main/docs/spec.md)
+桌面客户端显示扩展时，可从侧栏点 **额度感知**，或从当前会话的内容标签打开。插件详情页可打开原生设置与完整面板。入口所在区域和首次引导由客户端管理。当前版本的浏览器面板与 Desktop 设置协议已有独立验收，Desktop 的原生侧栏和设置呈现仍待实机确认。 [桌面扩展协议](https://github.com/openai/mcp-extensions/blob/main/docs/spec.md)
 
 如果客户端只显示对话内 MCP Apps，可发起「打开额度感知设置」。也可在本机运行 `quota-awareness settings`，在默认浏览器打开面板并自动保存。终端按 `Ctrl+C` 停止本机面板。[MCP Apps 面板](https://developers.openai.com/plugins/build/chatgpt-ui)
+
+「自动恢复本地任务」控制额度等待中的已登记任务。关闭后可以用 `quota-awareness resume <任务 ID>` 请求一次经核验的恢复。已登记任务沿用原有自动恢复授权。Work 会话依据同一会话保存的交接记录手动接续。
 
 首次使用默认启用，**五小时和七天阈值均为 8%**。两个滑块可以分别在 **0%–100%** 之间按 **1%** 调节，支持拖动和方向键。松手或完成键盘调节后自动保存。
 
@@ -54,17 +58,19 @@ node scripts/install.mjs
 
 ## 任务暂停后怎么继续
 
-插件从已登录的 Codex 读取实时窗口。普通会话、短任务和单个短交付物跳过额度检查。明确的长任务开始时检查一次，仍有大量工作时才在 `recheckAt` 之后复查。正常读数缓存 45 秒，读取失败冷却 180 秒，并发预算请求共享一次实时读取。余额偏紧时可缩小步骤并继续。暂停判断使用新读数。额度读数一般只供内部判断，询问额度时才报告具体数字。 [额度数据来源](https://learn.chatgpt.com/docs/app-server)
+插件从已登录的 Codex 读取实时窗口。普通会话、短任务和单个短交付物跳过额度检查。明确的长任务开始时检查一次，仍有大量工作时才在 `recheckAt` 之后复查。可核对登录范围的正常读数最多缓存 45 秒，读取失败冷却 180 秒，同范围的并发检查共享实时读取。余额偏紧时可缩小步骤并继续。暂停判断使用新读数。额度读数一般只供内部判断，询问额度时才报告具体数字。 [额度数据来源](https://learn.chatgpt.com/docs/app-server)
 
 暂停汇报包含**已完成事项、验证结果、下一步和检查点 ID**。回到同一任务说「继续完成」，必要时附上 ID。模型会读回接续记录，核对工作区文件和最新额度。会话检查点包含进度、产物引用和下一步，实际产物保存在任务工作区。重复保存相同进度会返回同一个检查点 ID。已交给本地调度器的任务另有 Git 检查点与报告。
 
+会话检查点可附上任务、会话和 Git 标识，以及 `artifactIntegrity` 产物清单。清单的每项包含工作目录内的相对 `path` 和已计算的 `sha256`。在保存检查点的设备上执行 `quota-awareness checkpoint verify <检查点ID> --cwd <工作目录>`，即可核对文件是否与清单一致。缺少清单、文件变化、缺失或无法读取时，命令会返回对应状态和非零退出码。检查点回执确认进度已记录。原会话恢复和实际产物可用性分别由客户端及工作目录决定。
+
 | MCP 工具 | 用途 |
 | --- | --- |
-| `check_work_budget` | 按 `low`、`medium` 或 `high` 估算下一步成本，返回继续、缩小步骤或可信额度暂停。已知重置时间时附 `resumeAfter` |
+| `check_work_budget` | 按下一步的成本档判断是否继续、缩小步骤或暂停，同时区分额度不可用、关闭监管和服务明确限额。已知重置时间时附 `resumeAfter` |
 | `save_work_checkpoint` | 保存任务目标、进度、验证情况、产物引用和接续动作 |
 | `load_work_checkpoint` | 用原任务交接中的 ID 读取检查点 |
 | `open_quota_settings` | 打开面板或读取当前开关与阈值 |
-| `read_codex_quota` | 在明确请求额度诊断时查看原始窗口 |
+| `read_codex_quota` | 在明确请求额度诊断时查看原始窗口。关闭监管时仍可手动查询 |
 
 ## 接入 ChatGPT Work
 
@@ -85,7 +91,9 @@ node scripts/install.mjs
 3. 在 ChatGPT 的 **Plugins** 中添加自定义 MCP 服务。连接方式选 **Tunnel**，选择刚创建的隧道，再为 Work 会话启用插件。 [连接并测试插件](https://developers.openai.com/plugins/deploy/connect-chatgpt)
 4. 把下方规则加入 Work 项目指令，或将仓库里的额度感知技能和 MCP 连接打包为私有插件。 [额度感知技能](plugins/quota-awareness/skills/quota-awareness/SKILL.md) · [私有插件打包](https://developers.openai.com/plugins/build/plugins)
 
-> 只对明确耗时的长任务或用户主动要求监管时调用 `check_work_budget`，开始时一次，之后遵守 `recheckAt`。普通任务跳过额度工具。收到 `continue`、`short`、`unavailable` 或工具出错时继续。收到可信 `checkpoint` 或用户要求暂停时保存实际进度一次。恢复原任务时读取检查点，核对产物，并在监管开启时检查一次。用户关闭或要求绕过时跳过监管。
+> 明确耗时的长任务开始时检查一次，只在 `recheckAt` 到时且仍有大量工作时复查。普通任务跳过检查。`continue`、`short`、`unavailable`、`disabled` 或读取异常时继续。可信 `checkpoint`、`rate_limited` 或用户要求暂停时，保存实际进度一次。恢复原任务时读取检查点，核对产物，并在监管开启时检查一次。
+
+同一读取范围内的并发检查共享一次请求。App Server 明确报告文件凭证模式时，健康快照最多复用 45 秒。登录文件或相关配置的文件元数据变更后重新读取。凭证存储范围无法核对时，直接查实时额度。读取错误进入三分钟冷却，额度暂停和解除仍以实时读数为依据。
 
 Work 检查点支持原会话手动接续。若客户端提供经用户授权的同会话定时能力，可用可信重置时间安排接续。MCP 只返回重置时间和检查点 ID。已登记的本机任务由下文的调度器在同一 Codex 线程续跑。
 

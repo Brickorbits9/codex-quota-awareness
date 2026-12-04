@@ -1,6 +1,6 @@
 {
   "name": "codex-quota-awareness",
-  "version": "0.8.0-rc.1",
+  "version": "0.8.0-rc.2",
   "private": true,
   "type": "module",
   "imports": {
@@ -33,6 +33,9 @@
     "examples",
     ".agents/plugins/marketplace.json",
     "docs",
+    "PRIVACY.md",
+    "SECURITY.md",
+    "README.en.md",
     "CHANGELOG.md"
   ],
   "dependencies": {

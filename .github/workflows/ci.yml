@@ -3,7 +3,7 @@ name: Build and test
 on:
   pull_request:
   push:
-    branches: [main]
+    branches: [main, 'codex/**']
   workflow_dispatch:
 
 permissions:
@@ -28,6 +28,7 @@ jobs:
           node-version: ${{ matrix.node }}
           cache: npm
       - run: npm ci
+      - run: npm audit --omit=dev --audit-level=high
       - name: Generate the pinned Codex protocol
         run: |
           npm install --prefix "$RUNNER_TEMP/quota-codex" --no-audit --no-fund --no-save @openai/codex@0.172.0-alpha.2
@@ -37,5 +38,7 @@ jobs:
       - run: npm run typecheck
       - run: npm test
       - run: node --test research/scheduling/policy.test.mjs
+      - name: Check pilot dataset generation
+        run: node research/scheduling/sensitivity.mjs pilot "$RUNNER_TEMP/quota-sensitivity"
       - run: npm run build
       - run: npm pack --dry-run

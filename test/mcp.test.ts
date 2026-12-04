@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createServer } from "node:net";
@@ -34,7 +34,10 @@ async function makeFixture(t: TestContext, mode = "fixture")
   t.after(() => rm(cwd, { recursive: true, force: true }));
   const settings = join(cwd, "settings.json");
   const update = (short: number, weekly: number) => writeFile(settings, JSON.stringify({ mode, short, weekly }));
-  const env = { QUOTA_CODEX_BIN: fixture, QUOTA_FIXTURE_DIR: cwd, QUOTA_STATE_DIR: join(cwd, "state") };
+  const profile = join(cwd, "profile");
+  await mkdir(profile);
+  await writeFile(join(profile, "auth.json"), "fixture metadata only");
+  const env = { QUOTA_CODEX_BIN: fixture, QUOTA_FIXTURE_DIR: cwd, QUOTA_STATE_DIR: join(cwd, "state"), CODEX_HOME: profile };
   await update(45, 81);
   return { cwd, env, update };
 }
@@ -182,7 +185,7 @@ test("the settings panel saves independent pause thresholds and disables automat
   assert.ok("text" in panel);
   assert.match(panel.text, /暂停任务阈值/);
   assert.match(panel.text, /src="data:image\/png;base64,/);
-  assert.deepEqual(await callTool(client, settingsTool), { enabled: true, fiveHourPercent: 8, sevenDayPercent: 8 });
+  assert.deepEqual(await callTool(client, settingsTool), { enabled: true, fiveHourPercent: 8, sevenDayPercent: 8, autoResume: true });
 
   await callTool(client, updateSettingsTool, { fiveHourPercent: 3, sevenDayPercent: 2 });
   await update(4, 3);
@@ -198,14 +201,14 @@ test("the settings panel saves independent pause thresholds and disables automat
   await callTool(client, updateSettingsTool, { enabled: false });
   const before = await readFile(join(cwd, "calls.jsonl"), "utf8");
   const inactive = await callTool(client, budgetTool, { effort: "high" });
-  assert.equal(inactive.status, "continue");
+  assert.equal(inactive.status, "disabled");
   assert.equal(inactive.remainingPercent, null);
-  assert.equal((await client.callTool({ name: quotaTool, arguments: {} })).isError, true);
   assert.equal(await readFile(join(cwd, "calls.jsonl"), "utf8"), before);
+  assert.deepEqual(await readQuota(client), [70, 2]);
   await client.close();
 
   const resumed = await connectStdio(t, cwd, env);
-  assert.deepEqual(await callTool(resumed, settingsTool), { enabled: false, fiveHourPercent: 3, sevenDayPercent: 2 });
+  assert.deepEqual(await callTool(resumed, settingsTool), { enabled: false, fiveHourPercent: 3, sevenDayPercent: 2, autoResume: true });
   await callTool(resumed, updateSettingsTool, { enabled: true });
   assert.equal((await callTool(resumed, budgetTool, { effort: "low" })).status, "checkpoint");
 });
@@ -214,20 +217,20 @@ test("the bundled desktop server connects native entrypoints and settings to the
 {
   const { cwd, env } = await makeFixture(t);
   const legacy = await connectStdio(t, cwd, env, [cli, "stdio-compat"]);
-  const versionSixValues = { enabled: false, fiveHourPercent: 3, sevenDayPercent: 75 };
-  await callTool(legacy, updateSettingsTool, versionSixValues);
+  const savedValues = { enabled: false, fiveHourPercent: 3, sevenDayPercent: 75, autoResume: false };
+  await callTool(legacy, updateSettingsTool, savedValues);
   assert.equal(legacy.getServerCapabilities()?.experimental?.["openai/settings"], undefined);
 
   const desktop = await connectStdio(t, cwd, env, [cli, "desktop-settings"]);
   const capability = { readTool: nativeReadTool, updateTool: nativeUpdateTool };
   assert.deepEqual(desktop.getServerCapabilities()?.experimental?.["openai/settings"], capability);
-  assert.equal(desktop.getServerVersion()?.version, "0.8.0-rc.1");
+  assert.equal(desktop.getServerVersion()?.version, "0.8.0-rc.2");
   const { tools } = await desktop.listTools();
   assert.deepEqual(tools.map(tool => tool.name).sort(), nativeTools);
   const launcher = tools.find(tool => tool.name === settingsTool);
   assert.deepEqual(launcher?._meta?.ui, { resourceUri: "ui://quota-awareness/settings-v1.html", visibility: ["app"] });
   assert.deepEqual(launcher?._meta?.["openai/ui"], { entrypoints: [{ type: "global" }, { type: "thread" }] });
-  assert.deepEqual(await callTool(desktop, settingsTool), versionSixValues);
+  assert.deepEqual(await callTool(desktop, settingsTool), savedValues);
   const nativeResult = await desktop.callTool({ name: nativeReadTool, arguments: {}, _meta: { "openai/locale": "en-US" } });
   assert.notEqual(nativeResult.isError, true, JSON.stringify(nativeResult));
   assert.deepEqual(nativeResult.content, []);
@@ -236,7 +239,7 @@ test("the bundled desktop server connects native entrypoints and settings to the
     schema: { properties: Record<string, unknown> };
     layout: { items: unknown[] }[];
   };
-  assert.deepEqual(nativeSettings.values, versionSixValues);
+  assert.deepEqual(nativeSettings.values, savedValues);
   assert.deepEqual(nativeSettings.schema.properties.fiveHourPercent, {
     type: "integer", minimum: 0, maximum: 100, multipleOf: 1, title: "5-hour pause threshold (%)",
   });
@@ -249,7 +252,7 @@ test("the bundled desktop server connects native entrypoints and settings to the
     callTool(desktop, nativeUpdateTool, { set: { fiveHourPercent: 0 } }),
     callTool(legacy, updateSettingsTool, { sevenDayPercent: 100 }),
   ]);
-  assert.deepEqual(await callTool(legacy, settingsTool), { enabled: false, fiveHourPercent: 0, sevenDayPercent: 100 });
+  assert.deepEqual(await callTool(legacy, settingsTool), { enabled: false, fiveHourPercent: 0, sevenDayPercent: 100, autoResume: false });
   await assert.rejects(readFile(join(cwd, "calls.jsonl")), { code: "ENOENT" });
 });
 
@@ -259,7 +262,7 @@ test("an App Server outage allows work to continue without invented quota", asyn
   const client = await connectStdio(t, cwd, env, [cli]);
 
   const budget = await callTool(client, budgetTool, { effort: "high" });
-  assert.equal(budget.status, "continue");
+  assert.equal(budget.status, "unavailable");
   assert.equal(budget.remainingPercent, null);
   assert.ok(budget.reason);
   assert.match(String(budget.guidance), /正常继续/);
@@ -281,7 +284,7 @@ test("a confirmed server refusal can pause with no guessed reset time", async t 
   const { cwd, env } = await makeFixture(t, "quota-read-limit");
   const client = await connectStdio(t, cwd, env);
   const budget = await callTool(client, budgetTool, { effort: "high" });
-  assert.equal(budget.status, "checkpoint");
+  assert.equal(budget.status, "rate_limited");
   assert.equal(budget.remainingPercent, null);
   assert.equal(budget.resumeAfter, null);
   assert.match(String(budget.reason), /服务端报告额度限制/);
@@ -297,13 +300,13 @@ test("missing usage permission and old refusal snapshots continue without a chec
     ordinaryUsageAllowed: false,
     buckets: [],
   }, "high", now);
-  assert.equal(stale.status, "continue");
+  assert.equal(stale.status, "unavailable");
   assert.equal(stale.resumeAfter, null);
 
   const { cwd, env } = await makeFixture(t, "unknown");
   const client = await connectStdio(t, cwd, env);
   const budget = await callTool(client, budgetTool, { effort: "high" });
-  assert.equal(budget.status, "continue");
+  assert.equal(budget.status, "unavailable");
   assert.equal(budget.remainingPercent, null);
   assert.equal(budget.resumeAfter, null);
 });
