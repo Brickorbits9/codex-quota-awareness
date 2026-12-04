@@ -22,7 +22,11 @@ const saveTool = "save_work_checkpoint";
 const loadTool = "load_work_checkpoint";
 const settingsTool = "open_quota_settings";
 const updateSettingsTool = "update_quota_settings";
-const toolNames = [budgetTool, loadTool, quotaTool, saveTool, settingsTool, updateSettingsTool, "read_quota_settings"].sort();
+const nativeReadTool = "read_native_quota_settings";
+const nativeUpdateTool = "update_native_quota_settings";
+const panelTools = [settingsTool, updateSettingsTool, "read_quota_settings"];
+const nativeTools = [...panelTools, nativeReadTool, nativeUpdateTool].sort();
+const toolNames = [budgetTool, loadTool, quotaTool, saveTool, ...nativeTools].sort();
 
 async function makeFixture(t: TestContext, mode = "fixture")
 {
@@ -171,11 +175,13 @@ test("the settings panel saves independent pause thresholds and disables automat
   assert.equal(descriptor?.annotations?.readOnlyHint, true);
   const uri = "ui://quota-awareness/settings-v1.html";
   assert.deepEqual(descriptor?._meta?.ui, { resourceUri: uri });
+  assert.deepEqual(descriptor?._meta?.["openai/ui"], { entrypoints: [{ type: "global" }, { type: "thread" }] });
   assert.deepEqual(tools.find(tool => tool.name === updateSettingsTool)?._meta?.ui, { visibility: ["app"] });
   const { contents: [panel] } = await client.readResource({ uri });
   assert.equal(panel.mimeType, "text/html;profile=mcp-app");
   assert.ok("text" in panel);
   assert.match(panel.text, /暂停任务阈值/);
+  assert.match(panel.text, /src="data:image\/png;base64,/);
   assert.deepEqual(await callTool(client, settingsTool), { enabled: true, fiveHourPercent: 8, sevenDayPercent: 8 });
 
   await callTool(client, updateSettingsTool, { fiveHourPercent: 3, sevenDayPercent: 2 });
@@ -202,6 +208,49 @@ test("the settings panel saves independent pause thresholds and disables automat
   assert.deepEqual(await callTool(resumed, settingsTool), { enabled: false, fiveHourPercent: 3, sevenDayPercent: 2 });
   await callTool(resumed, updateSettingsTool, { enabled: true });
   assert.equal((await callTool(resumed, budgetTool, { effort: "low" })).status, "checkpoint");
+});
+
+test("the bundled desktop server connects native entrypoints and settings to the same stored fields", async t =>
+{
+  const { cwd, env } = await makeFixture(t);
+  const legacy = await connectStdio(t, cwd, env, [cli, "stdio-compat"]);
+  const versionSixValues = { enabled: false, fiveHourPercent: 3, sevenDayPercent: 75 };
+  await callTool(legacy, updateSettingsTool, versionSixValues);
+  assert.equal(legacy.getServerCapabilities()?.experimental?.["openai/settings"], undefined);
+
+  const desktop = await connectStdio(t, cwd, env, [cli, "desktop-settings"]);
+  const capability = { readTool: nativeReadTool, updateTool: nativeUpdateTool };
+  assert.deepEqual(desktop.getServerCapabilities()?.experimental?.["openai/settings"], capability);
+  assert.equal(desktop.getServerVersion()?.version, "0.7.0");
+  const { tools } = await desktop.listTools();
+  assert.deepEqual(tools.map(tool => tool.name).sort(), nativeTools);
+  const launcher = tools.find(tool => tool.name === settingsTool);
+  assert.deepEqual(launcher?._meta?.ui, { resourceUri: "ui://quota-awareness/settings-v1.html", visibility: ["app"] });
+  assert.deepEqual(launcher?._meta?.["openai/ui"], { entrypoints: [{ type: "global" }, { type: "thread" }] });
+  assert.deepEqual(await callTool(desktop, settingsTool), versionSixValues);
+  const nativeResult = await desktop.callTool({ name: nativeReadTool, arguments: {}, _meta: { "openai/locale": "en-US" } });
+  assert.notEqual(nativeResult.isError, true, JSON.stringify(nativeResult));
+  assert.deepEqual(nativeResult.content, []);
+  const nativeSettings = nativeResult.structuredContent as {
+    values: unknown;
+    schema: { properties: Record<string, unknown> };
+    layout: { items: unknown[] }[];
+  };
+  assert.deepEqual(nativeSettings.values, versionSixValues);
+  assert.deepEqual(nativeSettings.schema.properties.fiveHourPercent, {
+    type: "integer", minimum: 0, maximum: 100, multipleOf: 1, title: "5-hour pause threshold (%)",
+  });
+  assert.deepEqual(nativeSettings.layout[0].items.at(-1), { kind: "tool", tool: settingsTool });
+  for (const set of [{}, { enabled: 1 }, { fiveHourPercent: 0.5 }, { fiveHourPercent: 101 }, { extra: 1 }])
+  {
+    assert.equal((await desktop.callTool({ name: nativeUpdateTool, arguments: { set } })).isError, true);
+  }
+  await Promise.all([
+    callTool(desktop, nativeUpdateTool, { set: { fiveHourPercent: 0 } }),
+    callTool(legacy, updateSettingsTool, { sevenDayPercent: 100 }),
+  ]);
+  assert.deepEqual(await callTool(legacy, settingsTool), { enabled: false, fiveHourPercent: 0, sevenDayPercent: 100 });
+  await assert.rejects(readFile(join(cwd, "calls.jsonl")), { code: "ENOENT" });
 });
 
 test("an App Server outage allows work to continue without invented quota", async t =>

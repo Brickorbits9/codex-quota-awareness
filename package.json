@@ -1,6 +1,6 @@
 {
   "name": "codex-quota-awareness",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "private": true,
   "type": "module",
   "imports": {
@@ -28,10 +28,12 @@
   "files": [
     "dist/src",
     "ui/settings.html",
+    "scripts/install.mjs",
     "plugins",
     "examples",
     ".agents/plugins/marketplace.json",
-    "docs"
+    "docs",
+    "CHANGELOG.md"
   ],
   "dependencies": {
     "@modelcontextprotocol/sdk": "1.32.2",

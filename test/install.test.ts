@@ -47,5 +47,10 @@ test("installing an upgrade preserves disabled Codex registrations and refreshes
 
   assert.equal(readFileSync(config, "utf8"), originalConfig);
   assert.equal(readFileSync(join(cache, version, manifest), "utf8"), currentManifest);
+  const packageMcp = JSON.parse(readFileSync(join(packagePlugin, ".mcp.json"), "utf8"));
+  const cachedMcp = JSON.parse(readFileSync(join(cache, version, ".mcp.json"), "utf8"));
+  assert.deepEqual(cachedMcp, packageMcp);
+  assert.equal(cachedMcp.mcpServers["quota-awareness-settings"].command, process.execPath);
+  assert.deepEqual(cachedMcp.mcpServers["quota-awareness-settings"].args, [join(prefix, "bin", "quota-awareness-mcp"), "desktop-settings"]);
   assert.deepEqual(readdirSync(cache).sort(), ["0.0.1", version].sort());
 });

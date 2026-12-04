@@ -1,11 +1,11 @@
 import { execFile } from "node:child_process";
 import { randomBytes, timingSafeEqual } from "node:crypto";
 import { once } from "node:events";
-import { readFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { promisify } from "node:util";
 import { patchQuotaSettings, quotaSettingsPatch, readQuotaSettings } from "./settings.ts";
+import { settingsHtml } from "./settings-view.ts";
 
 const host = "127.0.0.1";
 const maxBody = 1024;
@@ -53,7 +53,6 @@ async function patchSettings(request: IncomingMessage, response: ServerResponse,
 
 export async function serveSettingsPanel(directory: string)
 {
-  const html = await readFile(new URL(import.meta.resolve("#quota-settings-panel")), "utf8");
   const token = randomBytes(24).toString("base64url");
   const secret = Buffer.from(`Bearer ${token}`);
   const server = createServer({ headersTimeout: 5000, requestTimeout: 8000 }, (request, response) =>
@@ -66,9 +65,9 @@ export async function serveSettingsPanel(directory: string)
     if (request.headers.host !== authority) return json(response, 403, { error: "无效的面板地址。" });
     if (request.method === "GET" && request.url === "/")
     {
-      response.setHeader("Content-Security-Policy", "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'");
+      response.setHeader("Content-Security-Policy", "default-src 'none'; img-src data:; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'");
       response.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
-      return response.end(html);
+      return response.end(settingsHtml);
     }
     if (request.url !== "/settings") return json(response, 404, { error: "找不到该页面。" });
     if (!authorized(request, secret, origin)) return json(response, 403, { error: "面板会话无效。" });

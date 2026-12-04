@@ -1,11 +1,13 @@
 # 额度感知插件
 
+**v0.7.0 预览版** · Desktop 扩展已注册，实际显示由桌面客户端版本、当前模式及插件连接决定。
+
 额度感知插件为 Codex 和 ChatGPT Work 的长任务读取实时用量。额度监管面向明确的长任务。额度未知时继续，可信读数达到暂停阈值或服务端确认限额时，保存进度、汇报并停下。续做时读取检查点，核对现有产物和额度，再接上原任务。
 
 | 你想做什么 | 从哪里开始 |
 | --- | --- |
 | 为 Codex 长任务启用额度监管 | [安装到 Codex](#安装到-codex)，并启用 Hooks |
-| 调整五小时、七天暂停阈值，或一键关闭 | 运行 `quota-awareness settings` |
+| 调整五小时、七天暂停阈值，或一键关闭 | [打开设置](#设置暂停阈值) |
 | 让 ChatGPT Work 读取本机额度并保存进度 | [接入 ChatGPT Work](#接入-chatgpt-work) |
 | 让本机 Git 项目在指定时段按步骤运行和恢复 | [使用本地调度器](#使用本地调度器) |
 
@@ -19,23 +21,34 @@ cd codex-quota-awareness
 node scripts/install.mjs
 ```
 
-脚本安装 `quota-awareness` 和 `quota-awareness-mcp`，并注册 MCP 和本地插件。重开 Codex，在设置的 **Hooks** 页面审核并信任额度感知的命令。普通交互 Hook 不读取额度。明确的长任务由技能和 MCP 低频检查。在已登记的本地调度任务中，Hooks 可辅助执行收尾规则。 [Codex Hooks](https://learn.chatgpt.com/docs/hooks)
+脚本安装 `quota-awareness` 和 `quota-awareness-mcp`，注册本地插件及工作流 MCP，并绑定随附的 Desktop 设置服务。重开桌面应用，在 **插件 → 额度感知** 查看插件详情。使用 Hooks 前，在 **Hooks** 设置中审核并信任额度感知的命令。普通交互 Hook 不读取额度。明确的长任务由技能和 MCP 低频检查。 [本地插件安装](https://developers.openai.com/plugins/build/plugins#install-a-local-plugin-manually) · [Codex Hooks](https://learn.chatgpt.com/docs/hooks)
 
 - 默认安装在 `~/.local`。终端找不到命令时，可直接运行 `~/.local/bin/quota-awareness settings`，或把 `~/.local/bin` 加入 `PATH`。指定 `--prefix <绝对路径>` 时，使用对应的 `bin` 目录。
 - 安装脚本会从 `PATH` 查找 Codex，在 macOS 上也能找到 ChatGPT 桌面应用附带的 CLI。可用 `QUOTA_CODEX_BIN` 指定路径。
-- 只需 MCP 工具时，运行 `node scripts/install.mjs --mcp-only`。从旧版升级时，在仓库拉取新代码后运行 `node scripts/install.mjs --preserve-disabled`，沿用 Codex 插件和 MCP 的开关。客户端下一次连接会读取新版工具描述。
+- 使用预构建发布包时，从本版本源码目录运行 `node scripts/install.mjs --tarball /绝对路径/codex-quota-awareness-0.7.0.tgz`。只需独立 MCP 时，附加 `--mcp-only`。
+- 手头只有发布包时，可先解压，再从解压目录运行同一安装器。示例中的路径指向下载的安装包。
+
+  ```sh
+  package=/绝对路径/codex-quota-awareness-0.7.0.tgz
+  staging=$(mktemp -d)
+  tar -xzf "$package" -C "$staging"
+  node "$staging/package/scripts/install.mjs" --tarball "$package"
+  ```
+
+- 从旧版升级时，附加 `--preserve-disabled`，沿用 Codex 插件和独立 MCP 的开关。重开客户端后重新加载插件和工具。安装器沿用原设置及检查点。
+- 卸载时，先退出在用的设置面板及调度器。如果启用了后台调度，执行 `quota-awareness uninstall-agent`。然后运行 `codex plugin remove quota-awareness@quota-awareness-local`、`codex mcp remove quota-awareness`、`npm uninstall --global --prefix ~/.local codex-quota-awareness`。如果安装时指定了 `--prefix`，这里也使用该目录。状态目录保留，便于恢复配置和检查点。
 
 ## 设置暂停阈值
 
-```sh
-quota-awareness settings
-```
+桌面客户端显示扩展时，可从侧栏点 **额度感知**，或从当前会话的内容标签打开。插件详情页可以直接调整原生设置，也可以在其中打开完整面板。这些入口由客户端直接请求设置工具，无需发送消息。入口所在区域、原生表单样式和首次引导的显示由客户端管理。 [桌面扩展协议](https://github.com/openai/mcp-extensions/blob/main/docs/spec.md)
 
-命令会用默认浏览器打开本机面板。支持 MCP Apps 面板的 ChatGPT 会话也可直接输入「打开额度感知设置」。在本机终端按 `Ctrl+C` 可以关闭浏览器面板的本地服务。 [ChatGPT 插件面板](https://developers.openai.com/plugins/build/chatgpt-ui)
+如果客户端只显示对话内 MCP Apps，可发起「打开额度感知设置」。也可在本机运行 `quota-awareness settings`，在默认浏览器打开面板并自动保存。终端按 `Ctrl+C` 停止本机面板。[MCP Apps 面板](https://developers.openai.com/plugins/build/chatgpt-ui)
 
 首次使用默认启用，**五小时和七天阈值均为 8%**。两个滑块可以分别在 **0%–100%** 之间按 **1%** 调节，支持拖动和方向键。松手或完成键盘调节后自动保存。
 
-例如将**五小时设为 3%，七天设为 2%**。当五小时窗口降到 3% 或以下，或者七天窗口降到 2% 或以下，任务就进入收尾。点一下「启用额度感知」即可关闭自动额度干预，重新打开时沿用之前的阈值。
+例如将**五小时设为 3%，七天设为 2%**。当五小时窗口降到 3% 或以下，或者七天窗口降到 2% 或以下，任务就进入收尾。点一下「启用额度监管」即可关闭自动额度干预，重新打开时沿用之前的阈值。客户端的插件连接开关单独管理。关闭额度监管后，保持插件连接即可继续访问设置。
+
+客户端若提供安装后的 **设置** 引导，可按需打开或直接跳过。引导是客户端发起的会话操作。日常调整通过设置面板完成。
 
 设置保存在运行插件的电脑上。MCP、Hooks 和调度器使用同一个状态目录时共享设置。默认目录为 `~/.local/share/codex-quota-awareness`。使用自定义目录时，让 MCP 和 Hooks 的运行环境设置同一个 `QUOTA_STATE_DIR`，面板与调度命令也可用 `--state-dir <路径>` 指向该目录。
 
@@ -105,7 +118,7 @@ Work 检查点支持原会话手动接续。若客户端提供经用户授权的
 | `tick` / `serve` | 检查一次待办，或在终端持续调度 |
 | `install-agent --notify` / `uninstall-agent` | 在 macOS 安装带通知的后台调度，或卸载该服务 |
 
-本地报告保存于状态目录的 `reports/`，工作树位置和 Git 检查点引用写在报告里。遇到账户、线程或工作树变化时，调度器会保留进度并要求核对。若工作树在回合结束后有你认可的手动改动，可以用 `quota-awareness resume <任务ID> --accept-changes` 继续。自定义状态目录应放在被调度的 Git 项目之外，并让相关命令和后台服务指向同一位置。
+本地报告保存于状态目录的 `reports/`，工作树位置和 Git 检查点引用写在报告里。遇到账户、线程或工作树变化时，调度器会保留进度并要求核对。若工作树在回合结束后有你认可的手动改动，可以用 `quota-awareness resume <任务ID> --accept-changes` 继续。自定义状态目录应放在被调度的 Git 项目之外，并让相关命令和后台服务指向同一位置。关闭监管后，调度器仍核对已登记任务的账户；只有用旧版额度账户 ID 登记且缺少当前用户 ID 的任务需要重新启用监管以完成核验。
 
 ## 常见问题
 
@@ -132,4 +145,4 @@ npm test
 npm run build
 ```
 
-测试使用本地额度夹具，覆盖普通对话零探测、读数失败继续、短档建议、缓存与冷却、两个阈值的独立触发、开关持久化、检查点去重，以及 Git worktree 的派发与同线程恢复。
+测试使用本地额度夹具，覆盖原生入口元数据、结构化设置协议、跨进程配置更新、旧版安装升级、普通对话零探测、读数失败继续、短档建议、缓存与冷却、两个阈值的独立触发、检查点去重，以及 Git worktree 的派发与同线程恢复。

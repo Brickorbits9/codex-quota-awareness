@@ -106,10 +106,10 @@ async function startHttp()
 
 async function main()
 {
-  const [mode = "stdio", ...args] = process.argv.slice(2);
-  if (args.length || (mode !== "stdio" && mode !== "http"))
+  const [mode = "stdio-compat", ...args] = process.argv.slice(2);
+  if (args.length || !["stdio", "stdio-compat", "desktop-settings", "http"].includes(mode))
   {
-    throw new Error("Usage: quota-awareness-mcp [stdio|http]");
+    throw new Error("Usage: quota-awareness-mcp [stdio|stdio-compat|desktop-settings|http]");
   }
   if (mode === "http")
   {
@@ -117,7 +117,7 @@ async function main()
     return;
   }
 
-  const server = createQuotaMcpServer();
+  const server = createQuotaMcpServer(mode === "desktop-settings" ? "settings" : mode === "stdio-compat" ? "compat" : "full");
   const transport = new StdioServerTransport(undefined, undefined, { maxBufferSize: requestLimit });
   await server.connect(transport);
   process.stdin.once("end", () => void server.close().catch(() => undefined));

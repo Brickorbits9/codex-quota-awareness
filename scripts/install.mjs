@@ -1,12 +1,13 @@
 import { execFileSync } from "node:child_process";
-import { accessSync, constants, cpSync, existsSync, mkdtempSync, readFileSync, renameSync, rmSync } from "node:fs";
+import { accessSync, constants, cpSync, existsSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
-import { resolveCodexRuntime } from "../src/codex-version.ts";
 
 const project = fileURLToPath(new URL("..", import.meta.url));
+const sourceRuntime = new URL("../src/codex-version.ts", import.meta.url);
+const { resolveCodexRuntime } = await import(existsSync(sourceRuntime) ? sourceRuntime.href : new URL("../dist/src/codex-version.js", import.meta.url).href);
 
 function runNpm(args, options)
 {
@@ -45,6 +46,30 @@ function refreshInstalledPlugin(packageDirectory, codexDirectory)
   }
 }
 
+function configureSettingsServer(packageDirectory, command)
+{
+  const file = join(packageDirectory, "plugins", "quota-awareness", ".mcp.json");
+  const config = JSON.parse(readFileSync(file, "utf8"));
+  const server = config.mcpServers["quota-awareness-settings"];
+  server.command = process.execPath;
+  server.args = [command, "desktop-settings"];
+  if (process.env.QUOTA_STATE_DIR)
+  {
+    server.env = { QUOTA_STATE_DIR: resolve(process.env.QUOTA_STATE_DIR) };
+  }
+  const staged = mkdtempSync(join(packageDirectory, ".quota-mcp-"));
+  try
+  {
+    const temporaryFile = join(staged, ".mcp.json");
+    writeFileSync(temporaryFile, JSON.stringify(config, null, 2) + "\n");
+    renameSync(temporaryFile, file);
+  }
+  finally
+  {
+    rmSync(staged, { recursive: true, force: true });
+  }
+}
+
 function install()
 {
   const { values } = parseArgs({
@@ -52,12 +77,13 @@ function install()
       prefix: { type: "string", default: join(homedir(), ".local") },
       "mcp-only": { type: "boolean" },
       "preserve-disabled": { type: "boolean" },
+      "tarball": { type: "string" },
       help: { type: "boolean" },
     },
   });
   if (values.help)
   {
-    console.log("用法 node scripts/install.mjs [--prefix <npm 安装路径>] [--mcp-only] [--preserve-disabled]");
+    console.log("用法 node scripts/install.mjs [--prefix <npm 安装路径>] [--mcp-only] [--preserve-disabled] [--tarball <发布包>]");
     return;
   }
   if (process.platform === "win32")
@@ -76,18 +102,23 @@ function install()
   const packagingDirectory = mkdtempSync(join(tmpdir(), "quota-awareness-install-"));
   try
   {
-    runNpm(["ci", "--no-audit", "--no-fund"]);
-    runNpm(["run", "protocol"], { env: environment });
-    runNpm(["run", "build"]);
-    const files = JSON.parse(runNpm(["pack", "--json", "--pack-destination", packagingDirectory], {
-      stdio: ["ignore", "pipe", "inherit"],
-      encoding: "utf8",
-    }));
-    const tarball = join(packagingDirectory, files[0].filename);
+    let tarball = values.tarball && resolve(values.tarball);
+    if (!tarball)
+    {
+      runNpm(["ci", "--no-audit", "--no-fund"]);
+      runNpm(["run", "protocol"], { env: environment });
+      runNpm(["run", "build"]);
+      const files = JSON.parse(runNpm(["pack", "--json", "--pack-destination", packagingDirectory], {
+        stdio: ["ignore", "pipe", "inherit"],
+        encoding: "utf8",
+      }));
+      tarball = join(packagingDirectory, files[0].filename);
+    }
     runNpm(["install", "--global", "--prefix", prefix, "--no-audit", "--no-fund", tarball]);
 
     const command = join(prefix, "bin", "quota-awareness-mcp");
     accessSync(command, constants.R_OK);
+    if (!values["mcp-only"]) configureSettingsServer(packageDirectory, command);
     if (values["preserve-disabled"])
     {
       if (!values["mcp-only"])
@@ -104,9 +135,14 @@ function install()
       environment.CODEX_HOME = resolve(process.env.CODEX_HOME);
       codexEnvironment.push("--env", `CODEX_HOME=${environment.CODEX_HOME}`);
     }
+    if (process.env.QUOTA_STATE_DIR)
+    {
+      codexEnvironment.push("--env", `QUOTA_STATE_DIR=${resolve(process.env.QUOTA_STATE_DIR)}`);
+    }
     const codexOptions = { cwd: project, env: environment, stdio: "inherit" };
     execFileSync(runtime.binary, [
       "mcp", "add", "quota-awareness", ...codexEnvironment, "--", process.execPath, command,
+      values["mcp-only"] ? "stdio" : "stdio-compat",
     ], codexOptions);
     if (!values["mcp-only"])
     {

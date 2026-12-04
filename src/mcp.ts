@@ -1,10 +1,9 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import { readFileSync } from "node:fs";
-import { readFile } from "node:fs/promises";
 import { z } from "zod";
 import { inspectQuota } from "./probe.ts";
 import { readQuotaPolicy, workEfforts, workStatuses } from "./quota-policy.ts";
 import { patchQuotaSettings, quotaSettings, quotaSettingsPatch, readQuotaSettings } from "./settings.ts";
+import { settingsHtml, settingsLogo } from "./settings-view.ts";
 import { checkpointReceipt, loadWorkCheckpoint, saveWorkCheckpoint, workCheckpoint, workCheckpointInput } from "./work-checkpoint.ts";
 
 const quotaWindow = z.object(
@@ -49,6 +48,62 @@ const workBudget = z.object(
 const readOnly = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true };
 const settingsUri = "ui://quota-awareness/settings-v1.html";
 const settingsMimeType = "text/html;profile=mcp-app";
+const openSettingsTool = "open_quota_settings";
+const structuredSettings = { readTool: "read_native_quota_settings", updateTool: "update_native_quota_settings" };
+const localRead = { ...readOnly, openWorldHint: false };
+const localWrite = { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false };
+const appOnly = { ui: { visibility: ["app"] }, "openai/visibility": "private", "openai/widgetAccessible": true };
+const emptyInput = z.strictObject({});
+
+const percentField = z.object(
+{
+  title: z.string(), type: z.literal("integer"), minimum: z.literal(0), maximum: z.literal(100), multipleOf: z.literal(1),
+});
+const nativeReadSchema = z.object(
+{
+  schema: z.object(
+  {
+    type: z.literal("object"),
+    properties: z.object(
+    {
+      enabled: z.object({ type: z.literal("boolean"), title: z.string(), description: z.string() }),
+      fiveHourPercent: percentField,
+      sevenDayPercent: percentField,
+    }),
+  }),
+  values: quotaSettings,
+  layout: z.array(z.object(
+  {
+    kind: z.literal("group"),
+    title: z.string(),
+    items: z.array(z.discriminatedUnion("kind", [
+      z.object({ kind: z.literal("property"), property: z.string() }),
+      z.object({ kind: z.literal("tool"), tool: z.literal(openSettingsTool) }),
+    ])),
+  })),
+});
+
+function nativeSettingsView(locale: unknown)
+{
+  const chinese = typeof locale !== "string" || /^zh(?:[-_]|$)/i.test(locale);
+  const title = chinese ? "额度感知" : "Quota Awareness";
+  const range = { type: "integer" as const, minimum: 0 as const, maximum: 100 as const, multipleOf: 1 as const };
+  const properties = {
+    enabled: {
+      type: "boolean" as const,
+      title: chinese ? "启用额度监管" : "Enable quota monitoring",
+      description: chinese ? "控制额度监管。插件连接由客户端单独管理。" : "Controls quota monitoring. Manage the plugin connection separately in the client.",
+    },
+    fiveHourPercent: { ...range, title: chinese ? "五小时暂停阈值 (%)" : "5-hour pause threshold (%)" },
+    sevenDayPercent: { ...range, title: chinese ? "七天暂停阈值 (%)" : "7-day pause threshold (%)" },
+  };
+  const items = Object.keys(properties).map(property => ({ kind: "property" as const, property }));
+  return {
+    schema: { type: "object" as const, properties },
+    values: readQuotaSettings(),
+    layout: [{ kind: "group" as const, title, items: [...items, { kind: "tool" as const, tool: openSettingsTool }] }],
+  };
+}
 
 function toolResult(structuredContent: Record<string, unknown>)
 {
@@ -63,11 +118,8 @@ function quotaError(message: string)
   return { content: [{ type: "text" as const, text: message }], isError: true };
 }
 
-function registerSettings(server: McpServer)
+function registerSettings(server: McpServer, mode: "full" | "compat" | "settings")
 {
-  const emptyInput = z.strictObject({});
-  const localRead = { ...readOnly, openWorldHint: false };
-  const appOnly = { ui: { visibility: ["app"] }, "openai/visibility": "private", "openai/widgetAccessible": true };
   const read = () =>
   {
     try { return toolResult(readQuotaSettings()); }
@@ -77,16 +129,19 @@ function registerSettings(server: McpServer)
   server.registerResource("额度感知设置", settingsUri, { mimeType: settingsMimeType }, async () =>
   ({
     contents: [{ uri: settingsUri, mimeType: settingsMimeType,
-      text: await readFile(new URL(import.meta.resolve("#quota-settings-panel")), "utf8") }],
+      text: settingsHtml }],
   }));
-  server.registerTool("open_quota_settings",
+  server.registerTool(openSettingsTool,
   {
-    title: "打开额度感知设置",
+    title: "额度感知",
     description: "当用户要查看或调整额度感知开关与五小时、七天暂停阈值时，打开交互设置面板。",
     inputSchema: emptyInput,
     outputSchema: quotaSettings,
     annotations: localRead,
-    _meta: { ui: { resourceUri: settingsUri } },
+    _meta: {
+      ui: mode === "settings" ? { resourceUri: settingsUri, visibility: ["app"] } : { resourceUri: settingsUri },
+      ...(mode === "compat" ? {} : { "openai/ui": { entrypoints: [{ type: "global" }, { type: "thread" }] } }),
+    },
   }, read);
   server.registerTool("read_quota_settings",
   {
@@ -101,28 +156,58 @@ function registerSettings(server: McpServer)
     title: "保存面板设置",
     inputSchema: quotaSettingsPatch,
     outputSchema: quotaSettings,
-    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    annotations: localWrite,
     _meta: appOnly,
   }, input =>
   {
     try { return toolResult(patchQuotaSettings(input)); }
     catch { return quotaError("无法保存额度感知设置。"); }
   });
+  if (mode === "compat") return;
+
+  server.registerTool(structuredSettings.readTool,
+  {
+    title: "读取原生设置",
+    inputSchema: emptyInput,
+    outputSchema: nativeReadSchema,
+    annotations: localRead,
+    _meta: appOnly,
+  }, (_input, extra) =>
+  {
+    try
+    {
+      return { content: [], structuredContent: nativeSettingsView(extra._meta?.["openai/locale"]) };
+    }
+    catch { return quotaError("无法读取额度感知设置。"); }
+  });
+  server.registerTool(structuredSettings.updateTool,
+  {
+    title: "保存原生设置",
+    inputSchema: z.strictObject({ set: quotaSettingsPatch }),
+    outputSchema: z.strictObject({ values: quotaSettings }),
+    annotations: localWrite,
+    _meta: appOnly,
+  }, ({ set }) =>
+  {
+    try { return { content: [], structuredContent: { values: patchQuotaSettings(set) } }; }
+    catch { return quotaError("无法保存额度感知设置。"); }
+  });
 }
 
-export function createQuotaMcpServer()
+export function createQuotaMcpServer(mode: "full" | "compat" | "settings" = "full")
 {
-  const logo = readFileSync(new URL(import.meta.resolve("#quota-awareness-logo")));
   const server = new McpServer(
   {
     name: "quota-awareness",
-    version: "0.6.0",
-    icons: [{ src: `data:image/png;base64,${logo.toString("base64")}`, mimeType: "image/png", sizes: ["512x512"] }],
+    version: "0.7.0",
+    icons: [{ src: settingsLogo, mimeType: "image/png", sizes: ["512x512"] }],
   },
   {
-    instructions: "Use quota tools only for clearly long-running work or an explicit quota request. Skip ordinary, short and single-deliverable tasks. On a long task, check once and honor recheckAt while significant work remains. Continue on unknown quota, errors, or short. Pause only on a fresh confirmed limit or explicit user request. Save real progress once before pausing. On resumption, load the original checkpoint, verify the artifacts, and check once if enabled. resumeAfter is a confirmed reset estimate. Work checkpoints do not schedule a wake-up. Respect the user's off setting.",
+    capabilities: mode === "compat" ? {} : { experimental: { "openai/settings": structuredSettings } },
+    instructions: mode === "settings" ? undefined : "Use quota tools only for clearly long-running work or an explicit quota request. Skip ordinary, short and single-deliverable tasks. On a long task, check once and honor recheckAt while significant work remains. Continue on unknown quota, errors, or short. Pause only on a fresh confirmed limit or explicit user request. Save real progress once before pausing. On resumption, load the original checkpoint, verify the artifacts, and check once if enabled. resumeAfter is a confirmed reset estimate. Work checkpoints do not schedule a wake-up. Respect the user's off setting.",
   });
-  registerSettings(server);
+  registerSettings(server, mode);
+  if (mode === "settings") return server;
   server.registerTool("check_work_budget",
   {
     title: "Check the budget for the next work step",
