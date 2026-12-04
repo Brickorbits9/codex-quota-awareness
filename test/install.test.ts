@@ -12,7 +12,8 @@ test("installing an upgrade preserves disabled Codex registrations and refreshes
 {
   const directory = mkdtempSync(join(tmpdir(), "quota-installer-test-"));
   t.after(() => rmSync(directory, { recursive: true, force: true }));
-  const prefix = join(directory, "prefix");
+  const prefix = join(directory, "test's prefix");
+  const state = join(directory, "test's state");
   const codexDirectory = join(directory, "codex");
   const commands = join(directory, "commands");
   const plugin = fileURLToPath(new URL("../plugins/quota-awareness", import.meta.url));
@@ -40,6 +41,7 @@ test("installing an upgrade preserves disabled Codex registrations and refreshes
     ...process.env,
     CODEX_HOME: codexDirectory,
     QUOTA_CODEX_BIN: codex,
+    QUOTA_STATE_DIR: state,
     PATH: [commands, process.env.PATH ?? ""].join(delimiter),
   };
   execFileSync(process.execPath, args, { env });
@@ -52,5 +54,11 @@ test("installing an upgrade preserves disabled Codex registrations and refreshes
   assert.deepEqual(cachedMcp, packageMcp);
   assert.equal(cachedMcp.mcpServers["quota-awareness-settings"].command, process.execPath);
   assert.deepEqual(cachedMcp.mcpServers["quota-awareness-settings"].args, [join(prefix, "bin", "quota-awareness-mcp"), "desktop-settings"]);
+  assert.deepEqual(cachedMcp.mcpServers["quota-awareness-settings"].env, { QUOTA_STATE_DIR: state });
+  const hook = JSON.parse(readFileSync(join(cache, version, "hooks", "hooks.json"), "utf8"));
+  const quotaCli = join(prefix, "bin", "quota-awareness");
+  writeFileSync(quotaCli, "console.log(JSON.stringify(process.argv.slice(2)));\n");
+  const output = execFileSync("/bin/sh", ["-c", hook.hooks.UserPromptSubmit[0].hooks[0].command], { encoding: "utf8" });
+  assert.deepEqual(JSON.parse(output), ["hook-context", "--state-dir", state]);
   assert.deepEqual(readdirSync(cache).sort(), ["0.0.1", version].sort());
 });

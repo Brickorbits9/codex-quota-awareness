@@ -1,7 +1,7 @@
 import { execFileSync } from "node:child_process";
 import { accessSync, constants, cpSync, existsSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 
@@ -46,28 +46,50 @@ function refreshInstalledPlugin(packageDirectory, codexDirectory)
   }
 }
 
-function configureSettingsServer(packageDirectory, command)
+function writePluginConfig(file, value)
 {
-  const file = join(packageDirectory, "plugins", "quota-awareness", ".mcp.json");
-  const config = JSON.parse(readFileSync(file, "utf8"));
-  const server = config.mcpServers["quota-awareness-settings"];
-  server.command = process.execPath;
-  server.args = [command, "desktop-settings"];
-  if (process.env.QUOTA_STATE_DIR)
-  {
-    server.env = { QUOTA_STATE_DIR: resolve(process.env.QUOTA_STATE_DIR) };
-  }
-  const staged = mkdtempSync(join(packageDirectory, ".quota-mcp-"));
+  const staged = mkdtempSync(join(dirname(file), ".quota-install-"));
   try
   {
-    const temporaryFile = join(staged, ".mcp.json");
-    writeFileSync(temporaryFile, JSON.stringify(config, null, 2) + "\n");
+    const temporaryFile = join(staged, "config.json");
+    writeFileSync(temporaryFile, JSON.stringify(value, null, 2) + "\n");
     renameSync(temporaryFile, file);
   }
   finally
   {
     rmSync(staged, { recursive: true, force: true });
   }
+}
+
+function shellArgument(value)
+{
+  return "'" + value.replaceAll("'", "'\\''") + "'";
+}
+
+function configurePlugin(packageDirectory, prefix)
+{
+  const quotaDirectory = process.env.QUOTA_STATE_DIR && resolve(process.env.QUOTA_STATE_DIR);
+  const file = join(packageDirectory, "plugins", "quota-awareness", ".mcp.json");
+  const config = JSON.parse(readFileSync(file, "utf8"));
+  const server = config.mcpServers["quota-awareness-settings"];
+  server.command = process.execPath;
+  server.args = [join(prefix, "bin", "quota-awareness-mcp"), "desktop-settings"];
+  if (quotaDirectory)
+  {
+    server.env = { QUOTA_STATE_DIR: quotaDirectory };
+  }
+
+  const hooksFile = join(packageDirectory, "plugins", "quota-awareness", "hooks", "hooks.json");
+  const hooksConfig = JSON.parse(readFileSync(hooksFile, "utf8"));
+  const cli = join(prefix, "bin", "quota-awareness");
+  const args = [process.execPath, cli, "hook-context", ...(quotaDirectory ? ["--state-dir", quotaDirectory] : [])];
+  const hookCommand = `if test -r ${shellArgument(cli)}; then ${args.map(shellArgument).join(" ")}; fi`;
+  for (const group of Object.values(hooksConfig.hooks).flat())
+  {
+    for (const hook of group.hooks) hook.command = hookCommand;
+  }
+  writePluginConfig(file, config);
+  writePluginConfig(hooksFile, hooksConfig);
 }
 
 function install()
@@ -118,7 +140,7 @@ function install()
 
     const command = join(prefix, "bin", "quota-awareness-mcp");
     accessSync(command, constants.R_OK);
-    if (!values["mcp-only"]) configureSettingsServer(packageDirectory, command);
+    if (!values["mcp-only"]) configurePlugin(packageDirectory, prefix);
     if (values["preserve-disabled"])
     {
       if (!values["mcp-only"])
