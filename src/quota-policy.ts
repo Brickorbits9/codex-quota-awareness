@@ -68,7 +68,7 @@ export function evaluateQuotaPolicy(snapshot: Snapshot, effort: WorkEffort, now 
 type PolicyResult = ReturnType<typeof evaluateQuotaPolicy>;
 type Observation = { snapshot: Snapshot; at: number } | { reason: string; limited: boolean; at: number };
 const pending = new Map<string, Promise<Observation>>();
-let cached: { key: string; result: PolicyResult; until: number } | undefined;
+let cached: { source: string; result: PolicyResult; until: number } | undefined;
 
 async function observeQuota(cwd: string, timeoutMs: number): Promise<Observation>
 {
@@ -105,8 +105,7 @@ export async function readQuotaPolicy(effort: WorkEffort = "low", { cwd = proces
       return inactivePolicy(now);
     }
     const source = JSON.stringify([cwd, directory, process.env.QUOTA_STATE_DIR, process.env.QUOTA_CODEX_BIN]);
-    const key = JSON.stringify([source, settings]);
-    if (!force && cached?.key === key && now < cached.until)
+    if (!force && cached?.source === source && now < cached.until)
     {
       if (!cached.result.snapshot) return cached.result;
       const result = evaluateQuotaPolicy(cached.result.snapshot, effort, now, settings);
@@ -128,7 +127,6 @@ export async function readQuotaPolicy(effort: WorkEffort = "low", { cwd = proces
       cached = undefined;
       return inactivePolicy(Date.now());
     }
-    const latestKey = JSON.stringify([source, latest]);
     const { at } = observation;
     if ("limited" in observation && observation.limited)
     {
@@ -140,7 +138,7 @@ export async function readQuotaPolicy(effort: WorkEffort = "low", { cwd = proces
       ? evaluateQuotaPolicy(observation.snapshot, "low", at, latest)
       : unknownPolicy(at, observation.reason);
     cached = baseline.status === "continue"
-      ? { key: latestKey, result: baseline, until: observation.at + (baseline.snapshot ? healthyCacheMs : failureBackoffMs) }
+      ? { source, result: baseline, until: observation.at + (baseline.snapshot ? healthyCacheMs : failureBackoffMs) }
       : undefined;
     return baseline.snapshot && effort !== "low"
       ? evaluateQuotaPolicy(baseline.snapshot, effort, observation.at, latest)

@@ -33,11 +33,12 @@ export function budgetFor(snapshot: Snapshot | null, plan: Pick<TaskPlan, "limit
   const nextCheck = now + recheckMs;
   const unknown = (reason: string): Budget => ({ band: "unknown", remaining: null, reason, nextCheck });
   const disabled: Budget = { band: "normal", remaining: null, automatic: false, reason: "额度感知已关闭", nextCheck };
-  if (!snapshot) return settings.enabled ? unknown("当前无法读取额度") : disabled;
+  if (!settings.enabled) return disabled;
+  if (!snapshot) return unknown("当前无法读取额度");
   const age = now - Date.parse(snapshot.observedAt);
   if (!Number.isFinite(age) || age < -5000 || age > freshnessMs)
   {
-    return settings.enabled ? unknown("额度快照已过期") : disabled;
+    return unknown("额度快照已过期");
   }
   if (snapshot.ordinaryUsageAllowed === false)
   {
@@ -50,7 +51,6 @@ export function budgetFor(snapshot: Snapshot | null, plan: Pick<TaskPlan, "limit
   {
     return { band: "stop", remaining: null, stopReason: "service", reason: "服务端报告额度或支出限制", nextCheck };
   }
-  if (!settings.enabled) return disabled;
   if (snapshot.ordinaryUsageAllowed !== true) return unknown("服务端未确认普通额度可用");
   if ([...ids].some(id => !buckets.some(bucket => bucket.limitId === id))) return unknown("额度计量桶缺失");
   const windows = buckets.flatMap(bucket => [bucket.primary, bucket.secondary]).filter(window => window !== null);

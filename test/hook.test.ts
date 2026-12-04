@@ -7,6 +7,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import type { TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
+import { patchQuotaSettings } from "../src/settings.ts";
 import { State } from "../src/state.ts";
 import { parsePlan } from "../src/task-plan.ts";
 
@@ -76,5 +77,10 @@ test("the deadline hook keeps the existing managed worker decisions without a se
   const blocked = JSON.parse(s.run("PreToolUse", { cwd: worktree, tool_input: { command: "npm ci" } }));
   assert.equal(blocked.hookSpecificOutput.permissionDecision, "deny");
   assert.equal(s.run("PostToolUse", { cwd: worktree }), "");
+  patchQuotaSettings({ enabled: false }, s.directory);
+  assert.equal(s.run("UserPromptSubmit", { cwd: worktree }), "");
+  assert.equal(s.run("PreToolUse", { cwd: worktree, tool_input: { command: "npm ci" } }), "");
+  patchQuotaSettings({ enabled: true }, s.directory);
+  assert.match(s.run("PreToolUse", { cwd: worktree, tool_input: { command: "npm ci" } }), /deny/);
   assert.equal(s.calls(), "");
 });

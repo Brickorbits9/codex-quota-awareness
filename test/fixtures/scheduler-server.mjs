@@ -114,10 +114,17 @@ for await (const line of createInterface({ input: process.stdin })) {
       reply({ turn: { id: turnId, status: "inProgress" } });
       if (config.mode === "poll-race") {
         setTimeout(() => { if (active) complete("failed"); }, 1000).unref();
-      } else if (config.mode === "network-limited")
+      } else if (config.mode === "network-limited" || config.mode === "passive-limit")
       {
         send({ method: "account/rateLimits/updated", params: { rateLimits: { limitId: "codex",
           rateLimitReachedType: "workspace_owner_usage_limit_reached" } } });
+        if (config.mode === "passive-limit")
+        {
+          setTimeout(() =>
+          {
+            if (active) complete("completed");
+          }, 450).unref();
+        }
       } else if (config.mode === "network-active") {
         setTimeout(() => { if (active) complete("completed"); }, 450).unref();
       } else if (config.mode === "drop" || config.mode === "hold") {

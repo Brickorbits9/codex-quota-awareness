@@ -144,9 +144,11 @@ test("the scheduler uses each configured cutoff and honors the pause switch", as
   s.settings("normal", 3, 90);
   assert.equal((await s.tick())?.phase, "waiting_quota");
   assert.equal(s.count("turn/start"), 1);
+  const callsBeforeDisabled = s.count("account/rateLimits/read");
   patchQuotaSettings({ enabled: false }, s.stateDir);
   assert.equal((await s.tick())?.phase, "complete");
   assert.equal(s.count("turn/start"), 2);
+  assert.equal(s.count("account/rateLimits/read"), callsBeforeDisabled);
 });
 
 test("a short budget dispatches a bounded step even when its estimated cost exceeds the margin", async t =>
@@ -392,15 +394,53 @@ test("an older usage-only account still requires verification before another dis
   assert.equal(s.count("turn/start"), 1);
 });
 
-test("a definitive release rejection from the quota endpoint remains a service limit with thresholds disabled", async t =>
+test("the scheduler skips quota reads and steering on passive limits with supervision disabled", async t =>
 {
   const s = setup(t);
   patchQuotaSettings({ enabled: false }, s.stateDir);
+  s.settings("passive-limit");
+  assert.equal((await s.tick())?.checks[0]?.accepted, true);
   s.settings("quota-read-limit");
-  const result = await s.tick();
-  assert.equal(result?.phase, "waiting_quota");
-  assert.equal(result?.budget?.stopReason, "service");
-  assert.equal(s.count("turn/start"), 0);
+  assert.equal((await s.tick())?.phase, "complete");
+  assert.equal(s.count("account/read"), 2);
+  assert.equal(s.count("account/rateLimits/read"), 0);
+  assert.equal(s.count("turn/steer"), 0);
+  assert.equal(s.count("turn/interrupt"), 0);
+});
+
+test("an older usage-only task can be reviewed without a quota read when supervision is disabled", async t =>
+{
+  const s = setup(t);
+  s.settings("normal", 40, 90, null);
+  const first = await s.tick();
+  assert.equal(first?.identity?.user, null);
+  assert.ok(first?.identity?.usage);
+  patchQuotaSettings({ enabled: false }, s.stateDir);
+  s.settings();
+  const disabled = await s.tick();
+  assert.equal(disabled?.phase, "needs_review");
+  assert.deepEqual(disabled?.identity, first?.identity);
+  assert.deepEqual(disabled?.checks, first?.checks);
+  assert.equal(s.count("account/rateLimits/read"), 1);
+  assert.equal(s.count("turn/start"), 1);
+});
+
+test("a turn rejected by the service backs off with supervision disabled and retries without quota reads", async t =>
+{
+  const s = setup(t);
+  patchQuotaSettings({ enabled: false }, s.stateDir);
+  s.settings("rejected");
+  const rejected = await s.tick();
+  assert.equal(rejected?.phase, "waiting_quota");
+  assert.equal(rejected?.budget?.stopReason, "service");
+  assert.equal(rejected?.attempt, null);
+  assert.equal(rejected?.checks.length, 0);
+  assert.equal(await s.tick(), undefined);
+  s.settings();
+  s.advanceToDue();
+  assert.equal((await s.tick())?.checks[0]?.accepted, true);
+  assert.equal(s.count("account/rateLimits/read"), 0);
+  assert.equal(s.count("turn/start"), 2);
 });
 
 test("a definitive usage-limit rejection waits for quota without leaving an ambiguous intent", async t => {

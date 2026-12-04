@@ -247,10 +247,12 @@ export class Worker {
       if (event.method === "account/rateLimits/updated") updates.push(event.params.rateLimits);
     });
     try {
+      const user = await readAccountUser(server, task);
+      let settings = this.settings();
       if (task.attempt) {
-        const user = await readAccountUser(server, task);
         if (!task.identity?.user)
         {
+          if (!settings?.enabled) return this.review(task, "此旧任务需要通过额度账户标识核对原回合。请启用额度监管后重试。");
           const observed = await readQuota(server, task, this.now, user);
           if (!observed.snapshot) throw new Error("原登录账户未确认，稍后重新核对回合。");
         }
@@ -258,22 +260,26 @@ export class Worker {
         return await this.reconcile(task, server, needsReview);
       }
 
-      const observed = await readQuota(server, task, this.now);
+      if (!settings?.enabled && (!user || (task.identity?.usage && !task.identity.user)))
+      {
+        return this.review(task, "当前账户无法通过登录标识核对。请启用额度监管后重试。");
+      }
+      let observation = settings?.enabled ? await readQuota(server, task, this.now, user) : undefined;
       if (needsReview()) return this.review(task, reviewReason);
       const budgetAt = (model: string | null, settings: QuotaSettings | undefined) => {
-        const snapshot = updates.reduce((full, update) => mergeUpdate(update, full), observed.snapshot);
-        const limited = observed.limited || updates.some(update => reportsServiceLimit(update, task.plan, model));
+        const snapshot = updates.reduce((full, update) => mergeUpdate(update, full), observation?.snapshot ?? null);
+        const limited = settings?.enabled && (observation?.limited || updates.some(update => reportsServiceLimit(update, task.plan, model)));
         const budget = limited ? serviceStop(this.now())
           : budgetFor(snapshot, task.plan, model, this.now(), settings ?? uncheckedSettings);
         task = this.edit(task, current => {
-          current.identity = observed.identity;
+          current.identity = observation?.identity ?? { user, usage: current.identity?.usage ?? null };
           current.snapshot = snapshot;
           current.budget = budget;
           current.retries = 0;
         });
         return budget;
       };
-      let settings = this.settings();
+      settings = this.settings();
       let budget = budgetAt(task.model ?? task.plan.model ?? null, settings);
       if (this.shouldWaitForQuota(task, budget, settings)) return this.waitQuota(task, budget, settings);
       const config = { ...localPolicy, model: task.model ?? task.plan.model, cwd: task.worktree };
@@ -287,6 +293,12 @@ export class Worker {
 
       task = this.edit(task, current => { current.thread = thread.thread.id; current.model = thread.model; });
       settings = this.settings();
+      if (settings?.enabled && !observation)
+      {
+        observation = await readQuota(server, task, this.now, user);
+        if (needsReview()) return this.review(task, reviewReason);
+        settings = this.settings();
+      }
       budget = budgetAt(thread.model, settings);
       stopWatchingQuota();
       if (this.shouldWaitForQuota(task, budget, settings)) return this.waitQuota(task, budget, settings);
@@ -324,9 +336,9 @@ export class Worker {
 
   private shouldWaitForQuota(task: Task, budget: Budget, settings: QuotaSettings | undefined): boolean
   {
+    if (settings?.enabled === false) return false;
     if (budget.band === "stop") return true;
     if (!task.quotaWait) return false;
-    if (task.quotaWait.reason === "threshold" && settings?.enabled === false) return false;
     if (task.quotaWait.reason === "threshold" && !settings) return true;
     return budget.band === "unknown" || task.snapshot?.ordinaryUsageAllowed !== true;
   }
@@ -430,6 +442,8 @@ export class Worker {
     let refreshing: Promise<void> | undefined;
     const updatesDuringRead: RateLimitSnapshot[] = [];
     let accountMismatch = false;
+    const activeBudget = (snapshot: Snapshot | null, now: number) => settings?.enabled && serviceLimited
+      ? serviceStop(now) : budgetFor(snapshot, task.plan, task.model, now, settings ?? uncheckedSettings);
     const early = new Map<string, Turn>();
     const stop = server.subscribe(event => {
       if (event.method === "turn/completed" && event.params.threadId === threadId) {
@@ -467,7 +481,12 @@ export class Worker {
           settings = this.settings();
           nextSettings = Date.now() + 1000;
         }
-        const budget = serviceLimited ? serviceStop(now) : budgetFor(lastSnapshot, task.plan, task.model, now, settings ?? uncheckedSettings);
+        let budget = activeBudget(lastSnapshot, now);
+        if (!closing && budget.band === "stop")
+        {
+          settings = this.settings();
+          budget = activeBudget(lastSnapshot, now);
+        }
         const trigger: Closure | undefined = current.control ? "control"
           : this.options.signal?.aborted ? "shutdown"
           : needsReview() || accountMismatch ? "review"
@@ -498,16 +517,19 @@ export class Worker {
         }
         if (settings?.enabled && !closing && !refreshing && Date.now() >= nextPoll)
         {
+          settings = this.settings();
+          if (!settings?.enabled) continue;
           let nextDelay = Math.max(pollMs, activeFailureCooldownMs);
           refreshing = readQuota(server, current, this.now).then(observed => {
             if (closing || ending) return;
+            settings = this.settings();
+            if (!settings?.enabled) return;
             serviceLimited ||= observed.limited;
             if (observed.snapshot)
             {
               lastSnapshot = updatesDuringRead.reduce<Snapshot | null>((snapshot, update) => mergeUpdate(update, snapshot), observed.snapshot);
             }
-            const budget = serviceLimited ? serviceStop(this.now())
-              : budgetFor(observed.snapshot ? lastSnapshot : null, task.plan, task.model, this.now(), settings ?? uncheckedSettings);
+            const budget = activeBudget(observed.snapshot ? lastSnapshot : null, this.now());
             if (observed.snapshot && budget.band !== "unknown") nextDelay = pollMs;
             this.edit(task, row => { row.identity = observed.identity; row.snapshot = observed.snapshot ? lastSnapshot : null; row.budget = budget; });
           }).catch(error => {
