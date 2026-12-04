@@ -60,7 +60,7 @@ test("open browser panels and a separate Desktop MCP process preserve concurrent
   const client = await connect();
   const nativeDefaults = await client.callTool({ name: "read_native_quota_settings" });
   assert.notEqual(nativeDefaults.isError, true);
-  assert.deepEqual(nativeDefaults.structuredContent?.values, { enabled: true, fiveHourPercent: 8, sevenDayPercent: 8 });
+  assert.partialDeepStrictEqual(nativeDefaults.structuredContent, { values: { enabled: true, fiveHourPercent: 8, sevenDayPercent: 8 } });
   await assert.rejects(access(directory), { code: "ENOENT" });
 
   const [fiveHour, nativeUpdate, enabled] = await Promise.all([
@@ -84,6 +84,6 @@ test("open browser panels and a separate Desktop MCP process preserve concurrent
   const restarted = await connect();
   const restored = await restarted.callTool({ name: "read_native_quota_settings" });
   assert.notEqual(restored.isError, true);
-  assert.deepEqual(restored.structuredContent?.values, expected);
+  assert.partialDeepStrictEqual(restored.structuredContent, { values: expected });
   await assert.rejects(access(join(root, "calls.jsonl")), { code: "ENOENT" });
 });
