@@ -38,11 +38,12 @@ def plotSensitivity(source, output):
             axis.grid(axis="y", alpha=.2)
         axes[0, column].set_title(title, loc="left", fontsize=11)
         axes[1, column].set_xlabel(unit)
-    axes[0, 0].set_ylabel("Weighted on-time acceptance (%)")
-    axes[1, 0].set_ylabel("Worlds with a quota interruption (%)")
+    axes[0, 0].set_ylabel("On-time acceptance\n(weighted %)")
+    axes[1, 0].set_ylabel("Worlds with a quota\ninterruption (%)")
     figure.suptitle(f"Adaptive scheduling sensitivity across {baseline['worlds']:,} paired synthetic worlds")
     for extension in ("pdf", "png"):
-        figure.savefig(output.with_suffix(f".{extension}"), dpi=230, bbox_inches="tight")
+        metadata = {"CreationDate": None, "ModDate": None} if extension == "pdf" else {}
+        figure.savefig(output.with_suffix(f".{extension}"), dpi=230, bbox_inches="tight", metadata=metadata)
     plt.close(figure)
 
 

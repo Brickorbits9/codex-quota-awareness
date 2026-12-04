@@ -13,6 +13,7 @@ const settings = () => JSON.parse(readFileSync(scenarioPath, "utf8"));
 const history = () => existsSync(historyPath) ? JSON.parse(readFileSync(historyPath, "utf8")) : [];
 let active;
 let stickyLow = false;
+let refreshRaceReads = 0;
 
 const windows = (short, weekly, shortResetSeconds = 10_000) => ({
   limitId: "codex",
@@ -84,12 +85,14 @@ for await (const line of createInterface({ input: process.stdin })) {
       }
       const resetSeconds = config.mode === "refresh-race" && active ? 10_000 : config.shortResetSeconds;
       const rateLimits = windows(stickyLow && config.mode === "drop" ? 7 : config.short, config.weekly, resetSeconds);
-      if (["poll-race", "refresh-race"].includes(config.mode) && active) {
+      if (config.mode === "refresh-race" && active) refreshRaceReads++;
+      if (active && (config.mode === "poll-race" || (config.mode === "refresh-race" && refreshRaceReads === 1))) {
         send({ method: "account/rateLimits/updated", params: { rateLimits: { limitId: "codex", primary: { usedPercent: 93 } } } });
       }
       reply({ rateLimits, rateLimitsByLimitId: { codex: rateLimits }, ordinaryUsageAllowed: config.mode === "unknown" ? null : config.mode === "missing-usage-status" ? undefined : true,
         accountId: config.mode === "usage-identity-missing" ? null :
           config.mode === "different-usage" ? "different-fixture-usage" : "fixture-usage" });
+      if (config.mode === "refresh-race" && active && refreshRaceReads === 2) complete("completed");
       break;
     }
     case "thread/start":
@@ -159,8 +162,8 @@ for await (const line of createInterface({ input: process.stdin })) {
       {
         setTimeout(() =>
         {
-          if (active) complete("completed");
-        }, 850).unref();
+          if (active) complete("failed");
+        }, 5000).unref();
       } else if (config.mode === "drop" || config.mode === "hold") {
         if (config.mode === "drop") {
           stickyLow = true;

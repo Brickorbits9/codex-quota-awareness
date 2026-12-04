@@ -295,14 +295,11 @@ test("an in-flight full quota reply cannot overwrite a newer low-quota notificat
 test("a sparse notification from an expired quota window does not block the refreshed window", async t =>
 {
   const s = setup(t);
-  s.options.pollMs = 250;
-  s.settings("refresh-race", 25, 90, "original-user", 3);
-  const running = s.tick();
-  for (let retry = 0; s.count("turn/start") === 0 && retry < 100; retry++) await delay(15);
-  assert.equal(s.count("turn/start"), 1);
-  s.forward(10_000);
-  assert.equal((await running)?.checks[0]?.accepted, true);
-  assert.ok(s.count("account/rateLimits/read") > 1);
+  const now = s.options.now;
+  s.options.now = () => now() + (s.count("turn/start") ? 120_000 : 0);
+  s.settings("refresh-race", 25, 90, "original-user", 30);
+  assert.equal((await s.tick())?.checks[0]?.accepted, true);
+  assert.equal(s.count("account/rateLimits/read"), 3);
   assert.equal(s.count("turn/steer"), 0);
 });
 
