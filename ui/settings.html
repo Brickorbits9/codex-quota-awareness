@@ -6,16 +6,22 @@
 <style>
   :root
   {
-    color-scheme: light;
-    font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif;
-    color: #202124;
-    background: #f7f7f8;
-    --accent: #0a84ff;
-    --accent-text: #0066c7;
-    --subtle: #62656c;
-    --line: #e9e9ed;
+    color-scheme: light dark;
+    font-family: var(--font-sans, -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif);
+    color: var(--color-text-primary, light-dark(#202124, #f4f4f5));
+    background: var(--color-background-primary, light-dark(#f7f7f8, #202124));
+    --accent: light-dark(#0a84ff, #5aabff);
+    --accent-text: light-dark(#0066c7, #84c1ff);
+    --subtle: var(--color-text-secondary, light-dark(#62656c, #b9bac2));
+    --line: var(--color-border-secondary, light-dark(#e9e9ed, #404149));
+    --surface: var(--color-background-secondary, light-dark(#fff, #2a2b30));
+    --track: var(--color-background-tertiary, light-dark(#d9dbe0, #53555f));
+    --thumb: light-dark(#fff, #f2f3f5);
     --motion: 180ms cubic-bezier(.2, .75, .28, 1);
   }
+
+  :root[data-theme="light"] { color-scheme: light; }
+  :root[data-theme="dark"] { color-scheme: dark; }
 
   * { box-sizing: border-box; }
 
@@ -25,7 +31,7 @@
     margin: 0;
   }
 
-  body[data-embedded] { background: #fff; }
+  :root[data-embedded] { background: var(--color-background-primary, light-dark(#fff, #202124)); }
 
   main
   {
@@ -34,11 +40,25 @@
     padding: 40px 24px;
   }
 
-  body[data-embedded] main { padding: 12px 2px; }
+  :root[data-embedded] main { padding: 12px 8px; }
+
+  header
+  {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    margin-bottom: 18px;
+  }
+
+  header img
+  {
+    flex: none;
+    border-radius: 8px;
+  }
 
   h1
   {
-    margin: 0 0 18px;
+    margin: 0;
     font-size: 23px;
     font-weight: 680;
     letter-spacing: -.02em;
@@ -48,7 +68,7 @@
   {
     border: 1px solid var(--line);
     border-radius: 20px;
-    background: #fff;
+    background: var(--surface);
     overflow: hidden;
   }
 
@@ -89,7 +109,7 @@
     display: block;
     height: 30px;
     border-radius: 99px;
-    background: #d9dbe0;
+    background: var(--track);
     transition: background var(--motion);
     pointer-events: none;
   }
@@ -102,7 +122,7 @@
     height: 24px;
     margin: 3px;
     border-radius: 50%;
-    background: #fff;
+    background: var(--thumb);
     box-shadow: 0 1px 3px #2223;
     transition: transform var(--motion);
   }
@@ -125,18 +145,19 @@
     border-top: 1px solid var(--line);
   }
 
-  fieldset:disabled .thresholds { opacity: .53; }
+  fieldset:disabled .range { opacity: .57; }
+  fieldset:disabled output { color: var(--subtle); }
 
   h2
   {
-    margin: 0 0 5px;
+    margin: 0 0 10px;
     font-size: 15px;
     font-weight: 650;
   }
 
   .description
   {
-    margin: 0 0 16px;
+    margin: 12px 0 0;
     color: var(--subtle);
     font-size: 13px;
     line-height: 1.6;
@@ -172,7 +193,7 @@
     position: absolute;
     inset: 18px 12px;
     border-radius: 99px;
-    background: #e7e8ec;
+    background: var(--track);
     pointer-events: none;
   }
 
@@ -210,9 +231,9 @@
     appearance: none;
     width: 24px;
     height: 24px;
-    border: 1px solid #dadbe0;
+    border: 1px solid var(--line);
     border-radius: 50%;
-    background: #fff;
+    background: var(--thumb);
     box-shadow: 0 2px 5px #20212422;
     transition: transform var(--motion), box-shadow var(--motion);
   }
@@ -221,9 +242,9 @@
   {
     width: 22px;
     height: 22px;
-    border: 1px solid #dadbe0;
+    border: 1px solid var(--line);
     border-radius: 50%;
-    background: #fff;
+    background: var(--thumb);
     box-shadow: 0 2px 5px #20212422;
     transition: transform var(--motion), box-shadow var(--motion);
   }
@@ -241,7 +262,7 @@
     font-size: 12px;
   }
 
-  footer[data-error] { color: #a12622; }
+  footer[data-error] { color: var(--color-text-danger, light-dark(#a12622, #ffa29d)); }
 
   button
   {
@@ -266,13 +287,25 @@
   {
     :root { --motion: 0ms; }
   }
+
+  @media (forced-colors: active)
+  {
+    .switchTrack { border: 1px solid ButtonText; }
+    .switchTrack::after { background: ButtonText; }
+    .switch input:focus-visible + .switchTrack, input[type="range"]:focus-visible { outline-color: Highlight; }
+    input[type="range"] { appearance: auto; }
+    .rail { display: none; }
+  }
 </style>
 <body>
 <main>
-  <h1>额度感知设置</h1>
+  <header>
+    <img src="__QUOTA_LOGO_DATA_URL__" width="32" height="32" alt="">
+    <h1 data-copy="title">额度感知</h1>
+  </header>
   <div class="panel">
     <div class="setting">
-      <label for="enabled">启用额度感知</label>
+      <label for="enabled" data-copy="enabled">启用额度监管</label>
       <div class="switch">
         <input id="enabled" type="checkbox" role="switch" disabled>
         <span class="switchTrack" aria-hidden="true"></span>
@@ -280,11 +313,10 @@
     </div>
     <fieldset aria-labelledby="threshold-title" aria-describedby="threshold-description" disabled>
       <div class="thresholds">
-        <h2 id="threshold-title">暂停任务阈值</h2>
-        <p class="description" id="threshold-description">可信读数显示任一窗口达到设定阈值时，保存进度、汇报工作情况并暂停。</p>
+        <h2 id="threshold-title" data-copy="thresholds">暂停任务阈值</h2>
         <div class="slider">
           <div class="sliderHeading">
-            <label for="fiveHourPercent">五小时</label>
+            <label for="fiveHourPercent" data-copy="fiveHours">五小时</label>
             <output for="fiveHourPercent" aria-hidden="true">—</output>
           </div>
           <div class="range">
@@ -294,7 +326,7 @@
         </div>
         <div class="slider">
           <div class="sliderHeading">
-            <label for="sevenDayPercent">七天</label>
+            <label for="sevenDayPercent" data-copy="sevenDays">七天</label>
             <output for="sevenDayPercent" aria-hidden="true">—</output>
           </div>
           <div class="range">
@@ -305,9 +337,10 @@
       </div>
     </fieldset>
   </div>
+  <p class="description" id="threshold-description" data-copy="rule">任一窗口的可信剩余额度降至设定阈值时，长任务会保存进度并暂停。</p>
   <footer>
     <span role="status">正在读取设置…</span>
-    <button type="button" hidden>重试</button>
+    <button type="button" data-copy="retry" hidden>重试</button>
   </footer>
 </main>
 <script type="module">
@@ -317,35 +350,103 @@
   const sliders = [...document.querySelectorAll('input[type="range"]')];
   const status = document.querySelector('[role="status"]');
   const retry = document.querySelector('footer button');
+  const root = document.documentElement;
+  const copy = {
+    'zh-CN': {
+      title: '额度感知', enabled: '启用额度监管', thresholds: '暂停任务阈值', fiveHours: '五小时', sevenDays: '七天',
+      rule: '任一窗口的可信剩余额度降至设定阈值时，长任务会保存进度并暂停。', retry: '重试',
+      loading: '正在读取设置…', saving: '正在保存…', saved: '已保存',
+      readError: '无法读取设置。', writeError: '无法确认保存。请重试。',
+    },
+    en: {
+      title: 'Quota Awareness', enabled: 'Enable quota monitoring', thresholds: 'Pause thresholds',
+      fiveHours: 'Five hours', sevenDays: 'Seven days', retry: 'Retry',
+      rule: 'Long tasks save progress and pause when a confirmed reading for either window reaches its threshold.',
+      loading: 'Loading settings…', saving: 'Saving…', saved: 'Saved',
+      readError: 'Could not load settings.', writeError: 'Could not confirm the save. Try again.',
+    },
+  };
+  const hostStyles = [
+    '--color-text-primary', '--color-text-secondary', '--color-text-danger', '--color-background-primary',
+    '--color-background-secondary', '--color-background-tertiary', '--color-border-secondary', '--font-sans',
+  ];
+  const sliderKeys = new Set(['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Home', 'End', 'PageUp', 'PageDown']);
+  const heldKeys = new Set();
+  let language;
+  let percentFormatter;
+  let statusKey = 'loading';
+  let keyboardChanges = {};
+  let keyboardTimer;
+  let pointerSlider;
   let pending = {};
-  let saving = false;
-  let starting = false;
+  let saving;
+  let reading = false;
   let ready = false;
-  let bridge;
+  let revision = 0;
 
-  function setStatus(message, error = false)
+  function setLanguage(locale)
   {
-    status.textContent = message;
+    const next = /^zh(?:-|$)/i.test(locale) ? 'zh-CN' : 'en';
+    if (language === next) return;
+    language = next;
+    root.lang = next;
+    percentFormatter = new Intl.NumberFormat(next, { style: 'percent', maximumFractionDigits: 0 });
+    document.title = copy[next].title;
+    for (const element of document.querySelectorAll('[data-copy]'))
+    {
+      element.textContent = copy[next][element.dataset.copy];
+    }
+    status.textContent = copy[next][statusKey] ?? '';
+    if (ready) sliders.forEach(showRange);
+  }
+
+  function applyHostContext(context)
+  {
+    if (context?.theme === 'light' || context?.theme === 'dark') root.dataset.theme = context.theme;
+    if (typeof context?.locale === 'string') setLanguage(context.locale);
+    const variables = context?.styles?.variables;
+    if (!variables) return;
+    for (const name of hostStyles)
+    {
+      if (typeof variables[name] === 'string') root.style.setProperty(name, variables[name]);
+    }
+  }
+
+  function setStatus(key, error = false)
+  {
+    statusKey = key;
+    status.textContent = copy[language][key] ?? '';
     status.parentElement.toggleAttribute('data-error', error);
     retry.hidden = !error;
   }
 
-  function showRange(slider, showValue = true)
+  function showRange(slider)
   {
-    const percent = `${slider.value}%`;
-    slider.parentElement.style.setProperty('--percent', percent);
+    const percent = percentFormatter.format(slider.valueAsNumber / 100);
+    slider.parentElement.style.setProperty('--percent', `${slider.value}%`);
     slider.setAttribute('aria-valuetext', percent);
-    slider.closest('.slider').querySelector('output').textContent = showValue ? percent : '—';
+    slider.closest('.slider').querySelector('output').textContent = percent;
+  }
+
+  function validatedSettings(settings)
+  {
+    if (typeof settings?.enabled !== 'boolean' || sliders.some(({ id }) =>
+    {
+      return !Number.isInteger(settings[id]) || settings[id] < 0 || settings[id] > 100;
+    })) throw new Error('Invalid settings');
+    return settings;
   }
 
   function showSettings(settings)
   {
-    enabled.checked = settings.enabled;
+    enabled.checked = pending.enabled ?? settings.enabled;
     enabled.disabled = false;
-    fieldset.disabled = !settings.enabled;
+    fieldset.disabled = !enabled.checked;
     for (const slider of sliders)
     {
-      slider.value = String(settings[slider.id]);
+      if (slider === pointerSlider) continue;
+      const id = slider.id;
+      slider.value = String(keyboardChanges[id] ?? pending[id] ?? settings[id]);
       showRange(slider);
     }
   }
@@ -354,9 +455,14 @@
   {
     let requestId = 0;
     let loaded;
+    let observer;
     const requests = new Map();
     let receiveInitial;
-    const initial = new Promise(resolve => { receiveInitial = resolve; });
+    let readInitial = true;
+    const initial = new Promise(resolve =>
+    {
+      receiveInitial = resolve;
+    });
 
     function notify(method, params)
     {
@@ -371,7 +477,7 @@
         const timeout = setTimeout(() =>
         {
           requests.delete(id);
-          reject(new Error('面板连接超时'));
+          reject(new Error('Settings host timed out'));
         }, 8000);
         requests.set(id, { resolve, reject, timeout });
         window.parent.postMessage({ jsonrpc: '2.0', id, method, params }, '*');
@@ -386,21 +492,34 @@
       {
         requests.delete(data.id);
         clearTimeout(entry.timeout);
-        if (data.error) entry.reject(new Error('面板请求失败'));
+        if (data.error) entry.reject(new Error('Settings host request failed'));
         else entry.resolve(data.result);
       }
-      if (data.method === 'ui/notifications/tool-result') receiveInitial(data.params);
+      if (data.method === 'ui/notifications/tool-result') receiveInitial(data.params?.structuredContent);
+      if (data.method === 'ui/notifications/host-context-changed') applyHostContext(data.params);
+      if (data.method === 'ui/resource-teardown') void teardown(data.id);
     });
+
+    async function teardown(id)
+    {
+      observer?.disconnect();
+      await commitKeyboardChanges();
+      const result = hasChanges(pending) ? { error: { code: -32000, message: 'Could not confirm settings save' } } : { result: {} };
+      window.parent.postMessage({ jsonrpc: '2.0', id, ...result }, '*');
+    }
 
     async function connect()
     {
-      await request('ui/initialize', {
-        protocolVersion: '2026-01-26', appInfo: { name: 'quota-settings', version: '1.0.0' }, appCapabilities: {},
+      const result = await request('ui/initialize', {
+        protocolVersion: '2026-01-26',
+        appInfo: { name: 'quota-settings', version: '1.0.0' },
+        appCapabilities: { availableDisplayModes: ['inline', 'fullscreen'] },
       });
+      applyHostContext(result?.hostContext);
       notify('ui/notifications/initialized', {});
-      const observer = new ResizeObserver(() =>
+      observer = new ResizeObserver(([{ contentRect }]) =>
       {
-        notify('ui/notifications/size-changed', { height: document.documentElement.scrollHeight });
+        notify('ui/notifications/size-changed', { width: Math.ceil(contentRect.width), height: Math.ceil(contentRect.height) });
       });
       observer.observe(document.body);
     }
@@ -413,20 +532,31 @@
         throw error;
       });
       await loaded;
-      const result = await Promise.race([initial, new Promise(resolve => setTimeout(resolve, 700))]);
-      if (!ready && result?.structuredContent) return result.structuredContent;
-      const response = await request('tools/call', { name: 'read_quota_settings', arguments: {} });
-      if (response?.isError || !response?.structuredContent) throw new Error('无法读取设置');
-      return response.structuredContent;
+      if (readInitial)
+      {
+        readInitial = false;
+        const settings = await new Promise(resolve =>
+        {
+          const timer = setTimeout(resolve, 450);
+          initial.then(value =>
+          {
+            clearTimeout(timer);
+            resolve(value);
+          });
+        });
+        if (settings) return validatedSettings(settings);
+      }
+      return tool('read_quota_settings', {});
     }
 
-    async function write(change)
+    async function tool(name, args)
     {
-      const response = await request('tools/call', { name: 'update_quota_settings', arguments: change });
-      if (response?.isError || !response?.structuredContent) throw new Error('无法保存设置');
+      const response = await request('tools/call', { name, arguments: args });
+      if (response?.isError) throw new Error('Settings tool failed');
+      return validatedSettings(response?.structuredContent);
     }
 
-    return { read, write };
+    return { read, write: change => tool('update_quota_settings', change) };
   }
 
   async function localRequest(change)
@@ -438,63 +568,97 @@
       signal: AbortSignal.timeout(8000),
       keepalive: Boolean(change),
     });
-    if (!response.ok) throw new Error('设置请求失败');
-    return response.json();
+    if (!response.ok) throw new Error('Settings request failed');
+    return validatedSettings(await response.json());
   }
 
-  async function start()
+  function hasChanges(changes)
   {
-    if (starting) return;
-    starting = true;
-    setStatus('正在读取设置…');
+    return Object.keys(changes).length > 0;
+  }
+
+  async function load()
+  {
+    if (reading || saving || hasChanges(pending) || hasChanges(keyboardChanges) || pointerSlider) return;
+    reading = true;
+    const initialRead = !ready;
+    const readRevision = revision;
+    if (initialRead) setStatus('loading');
     try
     {
-      showSettings(await bridge.read());
+      const settings = await bridge.read();
+      if (revision === readRevision && !saving && !hasChanges(pending) && !hasChanges(keyboardChanges) && !pointerSlider)
+      {
+        showSettings(settings);
+      }
       ready = true;
-      setStatus('');
+      if (initialRead) setStatus('');
     }
     catch
     {
-      setStatus('无法读取设置。', true);
+      if (initialRead) setStatus('readError', true);
     }
     finally
     {
-      starting = false;
+      reading = false;
     }
   }
 
-  async function save()
+  function save()
   {
-    if (saving || !Object.keys(pending).length) return;
-    saving = true;
-    setStatus('正在保存…');
+    if (saving || !hasChanges(pending)) return saving;
+    revision++;
+    saving = savePending().finally(() =>
+    {
+      saving = undefined;
+    });
+    return saving;
+  }
+
+  async function savePending()
+  {
+    setStatus('saving');
     try
     {
-      while (Object.keys(pending).length)
+      while (hasChanges(pending))
       {
         const change = pending;
         pending = {};
-        try { await bridge.write(change); }
+        try
+        {
+          showSettings(await bridge.write(change));
+        }
         catch (error)
         {
           pending = { ...change, ...pending };
           throw error;
         }
       }
-      setStatus('已保存');
+      setStatus('saved');
     }
     catch
     {
-      setStatus('保存失败，改动尚未生效。', true);
-    }
-    finally
-    {
-      saving = false;
+      setStatus('writeError', true);
     }
   }
 
-  document.body.toggleAttribute('data-embedded', embedded);
-  bridge = embedded ? embeddedTransport() : { read: () => localRequest(), write: localRequest };
+  function commitKeyboardChanges()
+  {
+    clearTimeout(keyboardTimer);
+    if (!hasChanges(keyboardChanges)) return saving;
+    pending = { ...pending, ...keyboardChanges };
+    keyboardChanges = {};
+    return save();
+  }
+
+  function endPointerEdit()
+  {
+    pointerSlider = undefined;
+  }
+
+  root.toggleAttribute('data-embedded', embedded);
+  setLanguage(navigator.language);
+  const bridge = embedded ? embeddedTransport() : { read: () => localRequest(), write: localRequest };
   enabled.addEventListener('change', () =>
   {
     fieldset.disabled = !enabled.checked;
@@ -503,15 +667,50 @@
   });
   for (const slider of sliders)
   {
-    slider.addEventListener('input', () => showRange(slider));
+    slider.addEventListener('pointerdown', () =>
+    {
+      commitKeyboardChanges();
+      pointerSlider = slider;
+    });
+    slider.addEventListener('keydown', event =>
+    {
+      if (!sliderKeys.has(event.key)) return;
+      clearTimeout(keyboardTimer);
+      heldKeys.add(event.key);
+    });
+    slider.addEventListener('keyup', event =>
+    {
+      if (heldKeys.delete(event.key) && !heldKeys.size) keyboardTimer = setTimeout(commitKeyboardChanges, 220);
+    });
+    slider.addEventListener('blur', () =>
+    {
+      heldKeys.clear();
+      commitKeyboardChanges();
+    });
+    slider.addEventListener('input', () =>
+    {
+      showRange(slider);
+      if (heldKeys.size) keyboardChanges[slider.id] = slider.valueAsNumber;
+    });
     slider.addEventListener('change', () =>
     {
-      pending[slider.id] = Number(slider.value);
+      if (heldKeys.size) return;
+      pending[slider.id] = slider.valueAsNumber;
       void save();
     });
   }
-  retry.addEventListener('click', () => void (ready ? save() : start()));
-  void start();
+  window.addEventListener('pointerup', endPointerEdit);
+  window.addEventListener('pointercancel', endPointerEdit);
+  if (!embedded)
+  {
+    window.addEventListener('focus', () =>
+    {
+      if (ready) void load();
+    });
+    window.addEventListener('pagehide', commitKeyboardChanges);
+  }
+  retry.addEventListener('click', () => void (ready ? save() : load()));
+  void load();
 </script>
 </body>
 </html>
