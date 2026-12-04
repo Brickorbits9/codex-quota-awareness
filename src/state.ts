@@ -7,6 +7,7 @@ import type { Budget, Snapshot } from "./budget.ts";
 import type { QuotaSettings } from "./settings.ts";
 import type { TaskPlan } from "./task-plan.ts";
 import type { TreeSnapshot, Verification } from "./repository.ts";
+import { openStateDatabase } from "./state-database.ts";
 
 export type Phase = "ready" | "waiting_quota" | "waiting_connection" | "waiting_hours" | "running" | "closing" |
   "validating" | "paused" | "needs_review" | "complete" | "cancelled";
@@ -78,7 +79,8 @@ export class State {
   constructor(directory: string, readOnly = false) {
     if (!readOnly) mkdirSync(directory, { recursive: true, mode: 0o700 });
     this.directory = realpathSync(directory);
-    this.db = new DatabaseSync(join(this.directory, "state.sqlite"), { readOnly, timeout: readOnly ? 500 : 5000 });
+    const path = join(this.directory, "state.sqlite");
+    this.db = readOnly ? new DatabaseSync(path, { readOnly: true, timeout: 500 }) : openStateDatabase(path, 5000);
     if (!readOnly) this.db.exec(`
       PRAGMA journal_mode=WAL;
       PRAGMA synchronous=FULL;
@@ -151,7 +153,7 @@ export class State {
   async exclusive<T>(action: () => Promise<T>): Promise<T | undefined> {
     // A separate SQLite writer lock survives a long turn without blocking CLI controls.
     // The OS releases it if the process exits. Execution intent lives in the main DB.
-    const lock = new DatabaseSync(join(this.directory, "worker.sqlite"), { timeout: 0 });
+    const lock = openStateDatabase(join(this.directory, "worker.sqlite"), 0);
     try {
       try { lock.exec("BEGIN IMMEDIATE"); } catch (error) {
         if (/database is locked/i.test(String(error))) return undefined;

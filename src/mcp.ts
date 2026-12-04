@@ -199,7 +199,7 @@ export function createQuotaMcpServer(mode: "full" | "compat" | "settings" = "ful
   const server = new McpServer(
   {
     name: "quota-awareness",
-    version: "0.7.0",
+    version: "0.8.0-rc.1",
     icons: [{ src: settingsLogo, mimeType: "image/png", sizes: ["512x512"] }],
   },
   {

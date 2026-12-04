@@ -221,7 +221,7 @@ test("the bundled desktop server connects native entrypoints and settings to the
   const desktop = await connectStdio(t, cwd, env, [cli, "desktop-settings"]);
   const capability = { readTool: nativeReadTool, updateTool: nativeUpdateTool };
   assert.deepEqual(desktop.getServerCapabilities()?.experimental?.["openai/settings"], capability);
-  assert.equal(desktop.getServerVersion()?.version, "0.7.0");
+  assert.equal(desktop.getServerVersion()?.version, "0.8.0-rc.1");
   const { tools } = await desktop.listTools();
   assert.deepEqual(tools.map(tool => tool.name).sort(), nativeTools);
   const launcher = tools.find(tool => tool.name === settingsTool);

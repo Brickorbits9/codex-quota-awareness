@@ -1,10 +1,11 @@
 import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
-import { mkdir, open, readFile } from "node:fs/promises";
+import { mkdir, readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
 import { stateDirectory } from "./state.ts";
+import { openStateDatabase } from "./state-database.ts";
 
 const checkpointFolder = "work-checkpoints";
 const checkpointDatabase = "checkpoints.sqlite";
@@ -36,10 +37,7 @@ export async function saveWorkCheckpoint(input: WorkCheckpointInput, directory =
   const payload = JSON.stringify(workCheckpointInput.parse(input));
   const folder = join(directory, checkpointFolder);
   await mkdir(folder, { recursive: true, mode: 0o700 });
-  const path = join(folder, checkpointDatabase);
-  const file = await open(path, "a", 0o600);
-  await file.close();
-  const database = new DatabaseSync(path, { timeout: 3000 });
+  const database = openStateDatabase(join(folder, checkpointDatabase), 3000);
   try
   {
     database.exec(`CREATE TABLE IF NOT EXISTS work_checkpoints (

@@ -3,6 +3,7 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
 import { stateDirectory } from "./state.ts";
+import { openStateDatabase } from "./state-database.ts";
 
 const percent = z.number().int().min(0).max(100);
 export const quotaSettings = z.strictObject(
@@ -54,7 +55,7 @@ export function patchQuotaSettings(input: Partial<QuotaSettings>, directory = st
   const fiveHour = change.fiveHourPercent ?? null;
   const sevenDay = change.sevenDayPercent ?? null;
   mkdirSync(directory, { recursive: true, mode: 0o700 });
-  const database = new DatabaseSync(join(directory, "quota-settings.sqlite"), { timeout: 3000 });
+  const database = openStateDatabase(join(directory, "quota-settings.sqlite"), 3000);
   try
   {
     database.exec(`CREATE TABLE IF NOT EXISTS quota_settings (

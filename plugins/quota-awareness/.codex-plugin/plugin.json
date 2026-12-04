@@ -1,6 +1,6 @@
 {
   "name": "quota-awareness",
-  "version": "0.7.0",
+  "version": "0.8.0-rc.1",
   "description": "为明确的长任务低频读取 Codex 额度，在可信限额触发时保存进度，并支持已登记本地任务定时恢复。",
   "skills": "./skills/",
   "hooks": "./hooks/hooks.json",

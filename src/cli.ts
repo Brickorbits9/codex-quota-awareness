@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { readFile, realpath } from "node:fs/promises";
-import { isAbsolute, relative, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { parseArgs } from "node:util";
 import { checkVersion, resolveCodexRuntime } from "./codex-version.ts";
@@ -66,6 +66,34 @@ function requireTask(state: State, id: string): Task {
   const task = state.get(id);
   if (!task) throw new Error("找不到任务，请检查任务 ID。");
   return task;
+}
+
+async function resolveExistingParents(path: string): Promise<string>
+{
+  try
+  {
+    return await realpath(path);
+  }
+  catch (error)
+  {
+    const parent = dirname(path);
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT" || parent === path) throw error;
+    return join(await resolveExistingParents(parent), basename(path));
+  }
+}
+
+async function prepareRun(path: string, directory: string)
+{
+  const plan = parsePlan(JSON.parse(await readFile(resolve(path), "utf8")));
+  const repo = repository(await realpath(values.cwd ?? process.cwd()));
+  const statePath = await resolveExistingParents(directory);
+  const fromRepo = relative(repo.path, statePath);
+  if (!isAbsolute(fromRepo) && fromRepo !== ".." && !fromRepo.startsWith("../"))
+  {
+    throw new Error("调度状态目录须位于 Git 项目之外。");
+  }
+  if (!values.enqueue) checkVersion();
+  return { plan, repo, statePath };
 }
 
 function persistReport(state: State, task: Task): void {
@@ -165,7 +193,8 @@ async function main() {
     return;
   }
 
-  const state = new State(directory, command === "status");
+  const run = command === "run" ? await prepareRun(target!, directory) : undefined;
+  const state = new State(run?.statePath ?? directory, command === "status");
   const shutdown = new AbortController();
   const handleSignal = () => shutdown.abort();
   process.on("SIGINT", handleSignal);
@@ -184,15 +213,8 @@ async function main() {
       return;
     }
     const worker = new Worker(state, { signal: shutdown.signal });
-    if (command === "run") {
-      const plan = parsePlan(JSON.parse(await readFile(resolve(target), "utf8")));
-      const repo = repository(await realpath(values.cwd ?? process.cwd()));
-      const rel = relative(repo.path, await realpath(directory));
-      if (!isAbsolute(rel) && rel !== ".." && !rel.startsWith("../")) {
-        throw new Error("调度状态目录须位于 Git 项目之外。");
-      }
-      if (!values.enqueue) checkVersion();
-      const task = state.create(repo, plan);
+    if (run) {
+      const task = state.create(run.repo, run.plan);
       persistReport(state, task);
       console.error(`已登记任务 ${task.id}`);
       if (!values.enqueue) {

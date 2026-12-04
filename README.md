@@ -1,6 +1,6 @@
 # 额度感知插件
 
-**v0.7.0 预览版** · Desktop 扩展已注册，实际显示由桌面客户端版本、当前模式及插件连接决定。
+**v0.8.0-rc.1 本地发布候选** · Desktop 扩展已注册，实际显示由桌面客户端版本、当前模式及插件连接决定。
 
 额度感知插件为 Codex 和 ChatGPT Work 的长任务读取实时用量。额度监管面向明确的长任务。额度未知时继续，可信读数达到暂停阈值或服务端确认限额时，保存进度、汇报并停下。续做时读取检查点，核对现有产物和额度，再接上原任务。
 
@@ -25,11 +25,11 @@ node scripts/install.mjs
 
 - 默认安装在 `~/.local`。终端找不到命令时，可直接运行 `~/.local/bin/quota-awareness settings`，或把 `~/.local/bin` 加入 `PATH`。指定 `--prefix <绝对路径>` 时，使用对应的 `bin` 目录。
 - 安装脚本会从 `PATH` 查找 Codex，在 macOS 上也能找到 ChatGPT 桌面应用附带的 CLI。可用 `QUOTA_CODEX_BIN` 指定路径。
-- 使用预构建发布包时，从本版本源码目录运行 `node scripts/install.mjs --tarball /绝对路径/codex-quota-awareness-0.7.0.tgz`。只需独立 MCP 时，附加 `--mcp-only`。
+- 使用预构建发布包时，从本版本源码目录运行 `node scripts/install.mjs --tarball /绝对路径/codex-quota-awareness-0.8.0-rc.1.tgz`。只需独立 MCP 时，附加 `--mcp-only`。
 - 手头只有发布包时，可先解压，再从解压目录运行同一安装器。示例中的路径指向下载的安装包。
 
   ```sh
-  package=/绝对路径/codex-quota-awareness-0.7.0.tgz
+  package=/绝对路径/codex-quota-awareness-0.8.0-rc.1.tgz
   staging=$(mktemp -d)
   tar -xzf "$package" -C "$staging"
   node "$staging/package/scripts/install.mjs" --tarball "$package"
@@ -50,7 +50,7 @@ node scripts/install.mjs
 
 客户端若提供安装后的 **设置** 引导，可按需打开或直接跳过。引导是客户端发起的会话操作。日常调整通过设置面板完成。
 
-设置保存在运行插件的电脑上。MCP、Hooks 和调度器使用同一个状态目录时共享设置。默认目录为 `~/.local/share/codex-quota-awareness`。使用自定义目录时，让 MCP 和 Hooks 的运行环境设置同一个 `QUOTA_STATE_DIR`，面板与调度命令也可用 `--state-dir <路径>` 指向该目录。
+设置保存在运行插件的电脑上。任务状态目录还可能包含任务计划、路径、验收输出和检查点摘要。为自定义状态目录选择受当前用户控制、位于被调度仓库之外的私有路径。公开共享前检查 `status --json` 的内容。MCP、Hooks 和调度器使用同一个状态目录时共享设置。默认目录为 `~/.local/share/codex-quota-awareness`。使用自定义目录时，让 MCP 和 Hooks 的运行环境设置同一个 `QUOTA_STATE_DIR`，面板与调度命令也可用 `--state-dir <路径>` 指向该目录。
 
 ## 任务暂停后怎么继续
 
@@ -146,3 +146,17 @@ npm run build
 ```
 
 测试使用本地额度夹具，覆盖原生入口元数据、结构化设置协议、跨进程配置更新、旧版安装升级、普通对话零探测、读数失败继续、短档建议、缓存与冷却、两个阈值的独立触发、检查点去重，以及 Git worktree 的派发与同线程恢复。
+
+
+## 研究复现
+
+调度研究代码位于 `research/scheduling/`，默认安装包不含实验策略。模型费用、自然额度刷新和仿真时间分开计量。仿真不访问账户，也不会产生模型回合。
+
+```sh
+node --test research/scheduling/policy.test.mjs
+node research/scheduling/evaluate.mjs pilot /tmp/quota-pilot
+node research/scheduling/evaluate.mjs evaluation /tmp/quota-evaluation
+python3 research/scheduling/figures.py /tmp/quota-evaluation /tmp/quota-figures
+```
+
+图表脚本需要 Python 3 和 Matplotlib。两个配置使用不同种子。每次评估输出环境及输入摘要、任务与故障轨迹、逐策略事件和分层配对汇总。历史 QuotaFlow 回放可在提交 `2809a188f385c38aad8c932440d98f301af6cc6d` 使用 `node scripts/evaluate-replay.mjs --events` 复现。真实兼容性脚本位于 `research/live-compat/`。
