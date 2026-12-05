@@ -1,3 +1,4 @@
+import { hasExplicitQuotaRefusal } from "./quota.ts";
 import type { summarizeRateLimits } from "./quota.ts";
 import { defaultQuotaSettings } from "./settings.ts";
 import type { QuotaSettings } from "./settings.ts";
@@ -47,30 +48,41 @@ export function budgetFor(snapshot: Snapshot | null, plan: Pick<TaskPlan, "limit
   const ids = new Set(["codex", ...(plan.limitId ? [plan.limitId] : [])]);
   const buckets = snapshot.buckets.filter(bucket => ids.has(bucket.limitId ?? "") ||
     (model !== null && bucket.normalModelSlug === model));
-  if (buckets.some(bucket => bucket.spendControlReached || bucket.rateLimitReachedType))
+  if (buckets.some(hasExplicitQuotaRefusal))
   {
     return { band: "stop", remaining: null, stopReason: "service", reason: "服务端报告额度或支出限制", nextCheck };
   }
   if (snapshot.ordinaryUsageAllowed !== true) return unknown("服务端未确认普通额度可用");
-  if ([...ids].some(id => !buckets.some(bucket => bucket.limitId === id))) return unknown("额度计量桶缺失");
   const windows = buckets.flatMap(bucket => [bucket.primary, bucket.secondary]).filter(window => window !== null);
-  if (buckets.some(bucket => !bucket.primary && !bucket.secondary) ||
-      plan.windowsMinutes.some(minutes => !windows.some(window => window.windowDurationMins === minutes))) {
-    return unknown("配置要求的额度窗口数据不全");
-  }
-  const observed = windows.map(window => ({ left: window.remainingPercent, reset: Date.parse(window.resetsAt ?? ""),
-    threshold: pauseThreshold(window.windowDurationMins, settings) }));
-  if (observed.some(window => window.left === null || !Number.isFinite(window.reset) || window.reset <= now)) {
-    return unknown("窗口余量或重置时间不可用，需要补查");
-  }
-  const remaining = Math.min(...observed.map(window => window.left as number));
-  const spendable = Math.min(...observed.map(window => (window.left as number) - window.threshold));
-  if (spendable <= 0)
+  const observed = windows.flatMap(window =>
   {
-    const resetAt = Math.max(...observed.filter(window => window.left! <= window.threshold).map(window => window.reset));
+    const { remainingPercent: left, windowDurationMins: minutes } = window;
+    const reset = Date.parse(window.resetsAt ?? "");
+    if (left === null || !Number.isInteger(left) || left < 0 || left > 100 ||
+        minutes === null || !Number.isInteger(minutes) || minutes <= 0 || !Number.isFinite(reset) || reset <= now)
+    {
+      return [];
+    }
+    return [{ left, minutes, reset, spendable: left - pauseThreshold(minutes, settings) }];
+  });
+  const depleted = observed.filter(window => window.spendable <= 0);
+  if (depleted.length)
+  {
+    const resetAt = Math.max(...depleted.map(window => window.reset));
+    const remaining = Math.min(...observed.map(window => window.left));
+    const spendable = Math.min(...depleted.map(window => window.spendable));
     return { band: "stop", remaining, spendable, resetAt, stopReason: "threshold", nextCheck: resetAt + 1000,
       reason: "窗口余量达到暂停阈值" };
   }
+  if ([...ids].some(id => !buckets.some(bucket => bucket.limitId === id))) return unknown("额度计量桶缺失");
+  if (buckets.some(bucket => !bucket.primary && !bucket.secondary) ||
+      plan.windowsMinutes.some(minutes => !observed.some(window => window.minutes === minutes)))
+  {
+    return unknown("配置要求的有效额度窗口数据不全");
+  }
+  if (observed.length === 0 || observed.length !== windows.length) return unknown("窗口余量或重置时间不可用，需要补查");
+  const remaining = Math.min(...observed.map(window => window.left));
+  const spendable = Math.min(...observed.map(window => window.spendable));
   return { band: remaining <= threshold ? "short" : "normal", remaining, spendable, nextCheck, reason: "额度快照已确认" };
 }
 

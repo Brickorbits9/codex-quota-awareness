@@ -75,6 +75,11 @@ test("a depleted weekly window blocks the probe even when the short window has r
   await assert.rejects(probeRestart(await makeOptions(t, "low")), /余量不超过 8%/);
 });
 
+test("the diagnostic probe creates no model turn when a required window is past reset", async t =>
+{
+  await assert.rejects(probeRestart(await makeOptions(t, "expired")), /缺少有效窗口数据.*试验回合未启动/);
+});
+
 test("disconnecting mid-request fails without starting another App Server", async t => {
   await assert.rejects(inspectQuota(await makeOptions(t, "disconnect")), /App Server 已退出/);
 });

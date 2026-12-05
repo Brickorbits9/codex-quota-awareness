@@ -1,4 +1,5 @@
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { accessSync, constants, cpSync, existsSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -100,12 +101,13 @@ function install()
       "mcp-only": { type: "boolean" },
       "preserve-disabled": { type: "boolean" },
       "tarball": { type: "string" },
+      sha256: { type: "string" },
       help: { type: "boolean" },
     },
   });
   if (values.help)
   {
-    console.log("用法 node scripts/install.mjs [--prefix <npm 安装路径>] [--mcp-only] [--preserve-disabled] [--tarball <发布包>]");
+    console.log("用法 node scripts/install.mjs [--prefix <npm 安装路径>] [--mcp-only] [--preserve-disabled] [--tarball <发布包> [--sha256 <SHA-256>]]");
     return;
   }
   if (process.platform === "win32")
@@ -116,6 +118,20 @@ function install()
   {
     throw new Error("--prefix 不能为空。");
   }
+  let verifiedTarball;
+  if (values.sha256 !== undefined)
+  {
+    if (!values.tarball || !/^[a-f0-9]{64}$/i.test(values.sha256))
+    {
+      throw new Error("--sha256 需要与 --tarball 一起使用，并提供 64 位十六进制摘要。");
+    }
+    verifiedTarball = readFileSync(resolve(values.tarball));
+    const digest = createHash("sha256").update(verifiedTarball).digest("hex");
+    if (digest !== values.sha256.toLowerCase())
+    {
+      throw new Error("安装包 SHA-256 校验失败。");
+    }
+  }
 
   const runtime = resolveCodexRuntime();
   const prefix = resolve(values.prefix);
@@ -125,6 +141,11 @@ function install()
   try
   {
     let tarball = values.tarball && resolve(values.tarball);
+    if (verifiedTarball)
+    {
+      tarball = join(packagingDirectory, "verified.tgz");
+      writeFileSync(tarball, verifiedTarball, { mode: 0o600 });
+    }
     if (!tarball)
     {
       runNpm(["ci", "--no-audit", "--no-fund"]);

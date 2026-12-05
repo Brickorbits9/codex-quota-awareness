@@ -6,13 +6,14 @@ const directory = process.argv[2];
 const scenarioPath = join(directory, "settings.json");
 const historyPath = join(directory, "history.json");
 const events = join(directory, "calls.jsonl");
-const thread = { id: "fixture-thread", status: { type: "idle" } };
+const thread = { id: "fixture-thread", cwd: process.cwd(), status: { type: "idle" } };
 const defaultModel = "fixture-model";
 const send = message => process.stdout.write(JSON.stringify(message) + "\n");
 const settings = () => JSON.parse(readFileSync(scenarioPath, "utf8"));
 const history = () => existsSync(historyPath) ? JSON.parse(readFileSync(historyPath, "utf8")) : [];
 let active;
 let stickyLow = false;
+let refreshRaceReads = 0;
 
 const windows = (short, weekly, shortResetSeconds = 10_000) => ({
   limitId: "codex",
@@ -32,11 +33,21 @@ for await (const line of createInterface({ input: process.stdin })) {
   const config = settings();
   appendFileSync(events, JSON.stringify({ method, thread: params?.threadId, text: params?.input?.[0]?.text }) + "\n");
   const reply = result => send({ id, result });
+  const threadOptions = {
+    thread,
+    model: defaultModel,
+    cwd: config.mode === "wrong-thread-cwd" ? directory : process.cwd(),
+    approvalPolicy: "never",
+    sandbox: { type: "workspaceWrite", networkAccess: config.mode === "wrong-thread-policy" },
+  };
   switch (method) {
     case "initialize":
-      reply({ platformOs: process.platform });
+      reply({ platformOs: process.platform, codexHome: process.env.CODEX_HOME });
       break;
     case "initialized":
+      break;
+    case "config/read":
+      reply({ config: { cli_auth_credentials_store: config.credentialStore ?? "file" } });
       break;
     case "account/read":
       if (config.mode === "account-network")
@@ -44,25 +55,44 @@ for await (const line of createInterface({ input: process.stdin })) {
         send({ id, error: { code: -32000, message: "upstream HTTP 503" } });
         break;
       }
-      reply({ account: { type: "chatgpt", planType: "plus" }, userId: config.user });
+      reply({ account: { type: "chatgpt", planType: "plus", workspaceName: config.workspace }, userId: config.user });
       break;
     case "account/rateLimits/read": {
+      if (config.mode === "quota-read-timeout") break;
+      if (config.mode === "quota-read-spoof")
+      {
+        send({ id, error: { code: -32000, message: "upstream did not report usageLimitExceeded" } });
+        break;
+      }
       if (["network", "network-limited"].includes(config.mode) || (config.mode === "network-active" && active))
       {
         send({ id, error: { code: -32000, message: "upstream HTTP 503" } });
         break;
       }
-      if (config.mode === "quota-read-limit" || config.mode === "quota-refused")
+      if (config.mode === "quota-read-limit")
+      {
+        send({ id, error: { code: -32000, message: "usage rejected", data: { codexErrorInfo: "usageLimitExceeded" } } });
+        break;
+      }
+      if (config.mode === "quota-refused")
       {
         send({ id, error: { code: -32000, message: "usageLimitExceeded" } });
         break;
       }
-      const rateLimits = windows(stickyLow && config.mode === "drop" ? 7 : config.short, config.weekly, config.shortResetSeconds);
-      if (config.mode === "poll-race" && active) {
+      if (config.mode === "quota-read-account-change")
+      {
+        send({ method: "account/updated", params: { authMode: "chatgpt", reason: "unknown" } });
+      }
+      const resetSeconds = config.mode === "refresh-race" && active ? 10_000 : config.shortResetSeconds;
+      const rateLimits = windows(stickyLow && config.mode === "drop" ? 7 : config.short, config.weekly, resetSeconds);
+      if (config.mode === "refresh-race" && active) refreshRaceReads++;
+      if (active && (config.mode === "poll-race" || (config.mode === "refresh-race" && refreshRaceReads === 1))) {
         send({ method: "account/rateLimits/updated", params: { rateLimits: { limitId: "codex", primary: { usedPercent: 93 } } } });
       }
       reply({ rateLimits, rateLimitsByLimitId: { codex: rateLimits }, ordinaryUsageAllowed: config.mode === "unknown" ? null : config.mode === "missing-usage-status" ? undefined : true,
-        accountId: "fixture-usage" });
+        accountId: config.mode === "usage-identity-missing" ? null :
+          config.mode === "different-usage" ? "different-fixture-usage" : "fixture-usage" });
+      if (config.mode === "refresh-race" && active && refreshRaceReads === 2) complete("completed");
       break;
     }
     case "thread/start":
@@ -75,11 +105,12 @@ for await (const line of createInterface({ input: process.stdin })) {
       {
         send({ method: "account/updated", params: { authMode: null, planType: null, reason: null } });
       }
-      reply({ thread, model: defaultModel });
+      reply(threadOptions);
       break;
     case "thread/resume":
       if (params.threadId !== thread.id) throw new Error("thread changed");
-      reply({ thread, model: defaultModel });
+      if (config.mode === "worktree-drift") writeFileSync("manual.txt", "change during resume\n");
+      reply(threadOptions);
       break;
     case "thread/read":
       reply({ thread });
@@ -127,6 +158,12 @@ for await (const line of createInterface({ input: process.stdin })) {
         }
       } else if (config.mode === "network-active") {
         setTimeout(() => { if (active) complete("completed"); }, 450).unref();
+      } else if (config.mode === "refresh-race")
+      {
+        setTimeout(() =>
+        {
+          if (active) complete("failed");
+        }, 5000).unref();
       } else if (config.mode === "drop" || config.mode === "hold") {
         if (config.mode === "drop") {
           stickyLow = true;

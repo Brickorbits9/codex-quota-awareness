@@ -4,13 +4,14 @@ import { dirname } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import type { Turn } from "../.generated/v2/Turn.ts";
 import type { RateLimitSnapshot } from "../.generated/v2/RateLimitSnapshot.ts";
+import type { ThreadStartResponse } from "../.generated/v2/ThreadStartResponse.ts";
 import { AppServer, AppServerError } from "./app-server.ts";
 import type { AppServerOptions } from "./app-server.ts";
 import { budgetFor, chooseStep, recheckMs } from "./budget.ts";
 import type { Budget, Snapshot } from "./budget.ts";
-import { summarizeBucket, summarizeRateLimits } from "./quota.ts";
-import { artifactDigest, initWorktree, repository, snapshot, verify } from "./repository.ts";
-import type { Verification } from "./repository.ts";
+import { hasExplicitQuotaRefusal, summarizeBucket, summarizeRateLimits } from "./quota.ts";
+import { artifactDigest, checkpointRefMatches, initWorktree, persistCheckpointRef, repository, snapshot, verify } from "./repository.ts";
+import type { TreeSnapshot, Verification } from "./repository.ts";
 import { defaultQuotaSettings, readQuotaSettings } from "./settings.ts";
 import type { QuotaSettings } from "./settings.ts";
 import type { Checkpoint, Closure, Phase, State, Task } from "./state.ts";
@@ -55,20 +56,24 @@ function serviceStop(now: number): Budget
   return { band: "stop", remaining: null, stopReason: "service", nextCheck: now + recheckMs,
     reason: "服务端报告额度限制" };
 }
-const hash = (value?: string | null) => value ? createHash("sha256").update(value).digest("hex") : null;
+const hash = (value?: string | null) => typeof value === "string" && value.trim() ? createHash("sha256").update(value).digest("hex") : null;
 
-async function readAccountUser(server: AppServer, task: Task)
+async function readAccountIdentity(server: AppServer, task: Task)
 {
   const { account, userId } = await server.request("account/read", { refreshToken: false });
   if (account?.type !== "chatgpt") throw new AccountError("需要原任务使用的 ChatGPT 登录。");
   const user = hash(userId);
   if (task.identity?.user && user !== task.identity.user) throw new AccountError("登录账户已变更或账户标识缺失。");
-  return user;
+  const workspace = hash(account.workspaceName);
+  if (task.identity?.workspace && workspace && workspace !== task.identity.workspace)
+    throw new AccountError("登录工作区已变更。");
+  return { user, workspace: workspace ?? task.identity?.workspace ?? null };
 }
 
-async function readQuota(server: AppServer, task: Task, now: () => number, user?: string | null)
+async function readQuota(server: AppServer, task: Task, now: () => number,
+  account?: Awaited<ReturnType<typeof readAccountIdentity>>)
 {
-  const accountUser = user === undefined ? await readAccountUser(server, task) : user;
+  const identityAccount = account ?? await readAccountIdentity(server, task);
   let response;
   try
   {
@@ -78,10 +83,11 @@ async function readQuota(server: AppServer, task: Task, now: () => number, user?
   {
     const limited = error instanceof AppServerError && error.rateLimited;
     const usageOnly = task.identity?.usage && !task.identity.user;
-    if ((!accountUser || usageOnly) && !limited) throw error;
-    return { identity: { user: usageOnly ? null : accountUser, usage: task.identity?.usage ?? null }, snapshot: null, limited };
+    if ((!identityAccount.user || usageOnly) && !limited) throw error;
+    return { identity: { ...identityAccount, user: usageOnly ? null : identityAccount.user, usage: task.identity?.usage ?? null },
+      snapshot: null, limited };
   }
-  const identity = { user: accountUser, usage: hash(response.accountId) };
+  const identity = { ...identityAccount, usage: hash(response.accountId) };
   if (!identity.user && !identity.usage) throw new AccountError("服务端没有提供可核对的账户标识。");
   if (task.identity?.usage && task.identity.usage !== identity.usage)
   {
@@ -91,32 +97,37 @@ async function readQuota(server: AppServer, task: Task, now: () => number, user?
 }
 
 class AccountError extends Error {}
+class CheckpointError extends Error {}
 
 function reportsServiceLimit(raw: RateLimitSnapshot, plan: Task["plan"], model: string | null)
 {
   const id = raw.limitId ?? "codex";
   const relevant = id === "codex" || id === plan.limitId || (model !== null && raw.normalModelSlug === model);
-  return relevant && (raw.spendControlReached === true || Boolean(raw.rateLimitReachedType));
+  return relevant && hasExplicitQuotaRefusal(raw);
 }
 
-function mergeUpdate(raw: RateLimitSnapshot, full: Snapshot | null): Snapshot | null
+function mergeUpdate(raw: RateLimitSnapshot, full: Snapshot | null, now: number, anchor: Snapshot | null = full): Snapshot | null
 {
   if (!full) return full;
   const update = summarizeBucket(raw.limitId, raw);
   const current = full.buckets.find(bucket => bucket.limitId === (update.limitId ?? "codex"));
   if (!current) return full;
-  // Sparse events may tighten a full snapshot. Only a full read can permit a new dispatch.
-  const tighter = (previous: typeof current.primary, incoming: typeof update.primary) => {
-    if (!incoming || incoming.remainingPercent === null || incoming.remainingPercent >= (previous?.remainingPercent ?? 101)) {
+  const anchored = anchor?.buckets.find(bucket => bucket.limitId === current.limitId);
+  const tighter = (previous: typeof current.primary, incoming: typeof update.primary, knownReset: string | null | undefined) =>
+  {
+    if (!previous?.resetsAt || Date.parse(previous.resetsAt) <= now || !incoming || incoming.remainingPercent === null ||
+        incoming.remainingPercent >= (previous.remainingPercent ?? 101) ||
+        ((incoming.resetsAt ?? knownReset) !== previous.resetsAt) ||
+        (incoming.windowDurationMins && incoming.windowDurationMins !== previous.windowDurationMins))
+    {
       return previous;
     }
-    return { ...incoming, resetsAt: incoming.resetsAt ?? previous?.resetsAt ?? null,
-      windowDurationMins: incoming.windowDurationMins ?? previous?.windowDurationMins ?? null };
+    return { ...previous, usedPercent: incoming.usedPercent, remainingPercent: incoming.remainingPercent };
   };
   return { ...full, buckets: full.buckets.map(bucket => bucket !== current ? bucket : {
     ...current,
-    primary: tighter(current.primary, update.primary),
-    secondary: tighter(current.secondary, update.secondary),
+    primary: tighter(current.primary, update.primary, anchored?.primary?.resetsAt),
+    secondary: tighter(current.secondary, update.secondary, anchored?.secondary?.resetsAt),
     spendControlReached: current.spendControlReached || update.spendControlReached,
     rateLimitReachedType: current.rateLimitReachedType ?? update.rateLimitReachedType,
   }) };
@@ -128,6 +139,22 @@ function finishControl(task: Task): boolean {
   task.reason = task.control === "cancel" ? "用户取消，保留工作树" : "用户暂停，保留工作树";
   task.control = null;
   return true;
+}
+
+function canResumeQuota(task: Task, settings: QuotaSettings | undefined): boolean
+{
+  return Boolean(task.attempt || !task.quotaWait || task.quotaWait.manual || settings?.autoResume);
+}
+
+function matchesBaseline(current: TreeSnapshot, baseline: TreeSnapshot): boolean
+{
+  return current.head === baseline.head && current.tree === baseline.tree && current.index === baseline.index;
+}
+
+function confirmsThreadScope(response: ThreadStartResponse, worktree: string): boolean
+{
+  return response.cwd === worktree && response.thread?.cwd === worktree && response.approvalPolicy === "never" &&
+    response.sandbox?.type === "workspaceWrite" && response.sandbox.networkAccess === false;
 }
 
 export class Worker {
@@ -162,9 +189,10 @@ export class Worker {
       if (this.options.signal?.aborted) return;
       const settings = this.settings();
       const task = this.state.all().filter(candidate => !stopped.has(candidate.phase) &&
-        (candidate.next <= this.now() || (candidate.control && !candidate.attempt) ||
-          (settings && candidate.phase === "waiting_quota" && candidate.quotaWait?.reason === "threshold" &&
-            JSON.stringify(candidate.quotaWait.settings) !== JSON.stringify(settings))))
+        ((candidate.control && !candidate.attempt) || (canResumeQuota(candidate, settings) &&
+          (candidate.next <= this.now() ||
+            (settings && candidate.phase === "waiting_quota" && candidate.quotaWait?.reason === "threshold" &&
+              JSON.stringify(candidate.quotaWait.settings) !== JSON.stringify(settings))))))
         .sort((a, b) => a.next - b.next)[0];
       if (!task) return;
       try {
@@ -180,7 +208,8 @@ export class Worker {
             this.scheduleQuotaWait(current, serviceStop(this.now()), this.settings());
             return;
           }
-          if (current.attempt?.verifyStarted || error instanceof AccountError || (current.attempt && current.retries >= 3)) {
+          if (current.attempt?.verifyStarted || error instanceof AccountError || error instanceof CheckpointError ||
+            (current.attempt && current.retries >= 3)) {
             current.phase = "needs_review";
             current.reason = current.attempt ? `执行状态待核对，保留工作树。 ${reason}` : reason;
           } else if (current.attempt) {
@@ -188,6 +217,7 @@ export class Worker {
             current.next = this.now() + Math.min(5000 * 2 ** (current.retries - 1), recheckMs);
             current.reason = `连接中断或回合状态未知，将核对原线程。 ${reason}`;
           } else if (!finishControl(current)) {
+            if (current.quotaWait) current.quotaWait.manual = undefined;
             current.phase = "waiting_connection";
             current.retries++;
             current.next = this.now() + Math.min(recheckMs * 2 ** Math.min(current.retries - 1, 3), 120_000);
@@ -201,6 +231,7 @@ export class Worker {
 
   private async process(task: Task): Promise<Task> {
     if (!task.attempt && task.control) return this.edit(task, current => { finishControl(current); });
+    if (!canResumeQuota(task, this.settings())) return task;
     if (!task.attempt && !canRunAt(task.plan, this.now())) return this.waitHours(task);
     if (!task.baseline && !existsSync(task.worktree)) {
       mkdirSync(dirname(task.worktree), { recursive: true, mode: 0o700 });
@@ -223,7 +254,7 @@ export class Worker {
     }
     if (currentTree.head !== task.base) return this.review(task, "工作树 HEAD 已变化，请检查保留的改动。");
     if (!task.attempt) {
-      if (task.baseline ? (currentTree.tree !== task.baseline.tree || currentTree.index !== task.baseline.index)
+      if (task.baseline ? !matchesBaseline(currentTree, task.baseline)
         : currentTree.files.length > 0 || currentTree.index !== currentTree.tree) {
         return this.review(task, "工作树有未登记的改动，已暂停并保留文件。", currentTree);
       }
@@ -242,37 +273,41 @@ export class Worker {
     });
     const needsReview = () => accountChanged || Boolean(unexpectedRequest);
     const reviewReason = "派发前账户或权限发生变化，需要人工核对。";
-    const updates: RateLimitSnapshot[] = [];
+    let observation: Awaited<ReturnType<typeof readQuota>> | undefined;
+    const updates: { raw: RateLimitSnapshot; anchor: Snapshot | null }[] = [];
     const stopWatchingQuota = server.subscribe(event => {
-      if (event.method === "account/rateLimits/updated") updates.push(event.params.rateLimits);
+      if (event.method === "account/rateLimits/updated")
+        updates.push({ raw: event.params.rateLimits, anchor: observation?.snapshot ?? null });
     });
     try {
-      const user = await readAccountUser(server, task);
+      const account = await readAccountIdentity(server, task);
       let settings = this.settings();
+      if (!canResumeQuota(task, settings)) return task;
       if (task.attempt) {
-        if (!task.identity?.user)
+        if (!task.identity?.user || (settings?.enabled && task.identity?.usage))
         {
           if (!settings?.enabled) return this.review(task, "此旧任务需要通过额度账户标识核对原回合。请启用额度监管后重试。");
-          const observed = await readQuota(server, task, this.now, user);
+          const observed = await readQuota(server, task, this.now, account);
           if (!observed.snapshot) throw new Error("原登录账户未确认，稍后重新核对回合。");
         }
         if (needsReview()) return this.review(task, reviewReason);
         return await this.reconcile(task, server, needsReview);
       }
 
-      if (!settings?.enabled && (!user || (task.identity?.usage && !task.identity.user)))
+      if (!settings?.enabled && (!account.user || (task.identity?.usage && !task.identity.user)))
       {
         return this.review(task, "当前账户无法通过登录标识核对。请启用额度监管后重试。");
       }
-      let observation = settings?.enabled ? await readQuota(server, task, this.now, user) : undefined;
+      observation = settings?.enabled ? await readQuota(server, task, this.now, account) : undefined;
       if (needsReview()) return this.review(task, reviewReason);
       const budgetAt = (model: string | null, settings: QuotaSettings | undefined) => {
-        const snapshot = updates.reduce((full, update) => mergeUpdate(update, full), observation?.snapshot ?? null);
-        const limited = settings?.enabled && (observation?.limited || updates.some(update => reportsServiceLimit(update, task.plan, model)));
+        const now = this.now();
+        const snapshot = updates.reduce((full, { raw, anchor }) => mergeUpdate(raw, full, now, anchor), observation?.snapshot ?? null);
+        const limited = settings?.enabled && (observation?.limited || updates.some(({ raw }) => reportsServiceLimit(raw, task.plan, model)));
         const budget = limited ? serviceStop(this.now())
           : budgetFor(snapshot, task.plan, model, this.now(), settings ?? uncheckedSettings);
         task = this.edit(task, current => {
-          current.identity = observation?.identity ?? { user, usage: current.identity?.usage ?? null };
+          current.identity = observation?.identity ?? { ...account, usage: current.identity?.usage ?? null };
           current.snapshot = snapshot;
           current.budget = budget;
           current.retries = 0;
@@ -280,6 +315,7 @@ export class Worker {
         return budget;
       };
       settings = this.settings();
+      if (!canResumeQuota(task, settings)) return task;
       let budget = budgetAt(task.model ?? task.plan.model ?? null, settings);
       if (this.shouldWaitForQuota(task, budget, settings)) return this.waitQuota(task, budget, settings);
       const config = { ...localPolicy, model: task.model ?? task.plan.model, cwd: task.worktree };
@@ -289,16 +325,48 @@ export class Worker {
       if (needsReview()) return this.review(task, reviewReason);
       if ((task.thread && thread.thread.id !== task.thread) || (task.model && thread.model !== task.model) ||
           (task.plan.model && task.plan.model !== thread.model)) return this.review(task, "原线程或选定模型无法确认。");
+      if (!confirmsThreadScope(thread, task.worktree)) return this.review(task, "线程的工作目录、沙箱或审批策略无法确认。");
       if (thread.thread.status?.type === "active") return this.review(task, "同一线程已有活跃回合。");
 
       task = this.edit(task, current => { current.thread = thread.thread.id; current.model = thread.model; });
       settings = this.settings();
+      if (!canResumeQuota(task, settings)) return task;
       if (settings?.enabled && !observation)
       {
-        observation = await readQuota(server, task, this.now, user);
+        observation = await readQuota(server, task, this.now, account);
         if (needsReview()) return this.review(task, reviewReason);
         settings = this.settings();
+        if (!canResumeQuota(task, settings)) return task;
       }
+      const latest = task.checks.at(-1);
+      const baselineRef = task.baselineRef ?? (latest && matchesBaseline(latest.state, currentTree) ? latest.ref : undefined);
+      if (latest && baselineRef === latest.ref)
+      {
+        const artifacts = await Promise.all(latest.artifacts.map(artifact => artifactDigest(task.worktree, artifact.path)));
+        if (artifacts.some((artifact, index) => artifact?.sha256 !== latest.artifacts[index].sha256))
+        {
+          return this.review(task, "上次检查点的实际产物内容已变化。");
+        }
+      }
+      if (needsReview()) return this.review(task, reviewReason);
+      let beforeDispatch;
+      try
+      {
+        const currentRepo = repository(task.worktree);
+        if (currentRepo.path === task.worktree && currentRepo.common === task.common && currentRepo.base === task.base)
+          beforeDispatch = snapshot(task.worktree, task.base);
+      }
+      catch
+      {
+        return this.review(task, "派发前无法复核工作树。");
+      }
+      if (!beforeDispatch) return this.review(task, "派发前工作树身份已变化。");
+      if (!matchesBaseline(beforeDispatch, currentTree))
+        return this.review(task, "派发前工作树已变化，保留改动。", beforeDispatch);
+      if (baselineRef && !checkpointRefMatches(task.worktree, baselineRef, beforeDispatch.tree))
+        return this.review(task, "上次检查点的 Git 引用丢失或变化。", beforeDispatch);
+      settings = this.settings();
+      if (!canResumeQuota(task, settings)) return task;
       budget = budgetAt(thread.model, settings);
       stopWatchingQuota();
       if (this.shouldWaitForQuota(task, budget, settings)) return this.waitQuota(task, budget, settings);
@@ -308,6 +376,7 @@ export class Worker {
       task = this.edit(task, current => {
         if (finishControl(current)) return;
         if (!canRunAt(current.plan, this.now()) || this.options.signal?.aborted) return;
+        if (!canResumeQuota(current, this.settings())) return;
         current.attempt = { id: randomUUID(), step: selected.id, turnId: null, verifyStarted: false, quotaPolicy: "trusted" };
         current.quotaWait = undefined;
         current.phase = "running";
@@ -402,7 +471,7 @@ export class Worker {
       ? last.id === attempt.turnId
       : last.items.some(item => item.type === "userMessage" && (item.clientId === attempt.id ||
           item.content.some(input => input.type === "text" && input.text.startsWith(attemptMarker(attempt.id))))));
-    if (thread.id !== task.thread || thread.status.type === "active" || !matches || last.status === "inProgress") {
+    if (thread.id !== task.thread || thread.cwd !== task.worktree || thread.status.type === "active" || !matches || last.status === "inProgress") {
       return this.review(task, "无法确认原回合已结束，保留执行意图供核对。", snapshot(task.worktree, task.base));
     }
     const step = task.plan.steps.find(step => step.id === attempt.step);
@@ -452,7 +521,7 @@ export class Worker {
       } else if (event.method === "account/rateLimits/updated") {
         const update = event.params.rateLimits;
         serviceLimited ||= reportsServiceLimit(update, task.plan, task.model);
-        lastSnapshot = mergeUpdate(update, lastSnapshot);
+        lastSnapshot = mergeUpdate(update, lastSnapshot, this.now());
         if (refreshing) updatesDuringRead.push(update);
       }
     });
@@ -519,6 +588,7 @@ export class Worker {
         {
           settings = this.settings();
           if (!settings?.enabled) continue;
+          const anchor = lastSnapshot;
           let nextDelay = Math.max(pollMs, activeFailureCooldownMs);
           refreshing = readQuota(server, current, this.now).then(observed => {
             if (closing || ending) return;
@@ -527,9 +597,12 @@ export class Worker {
             serviceLimited ||= observed.limited;
             if (observed.snapshot)
             {
-              lastSnapshot = updatesDuringRead.reduce<Snapshot | null>((snapshot, update) => mergeUpdate(update, snapshot), observed.snapshot);
+              const now = this.now();
+              lastSnapshot = updatesDuringRead.reduce<Snapshot | null>((snapshot, update) =>
+                mergeUpdate(update, snapshot, now, anchor), observed.snapshot);
             }
-            const budget = activeBudget(observed.snapshot ? lastSnapshot : null, this.now());
+            else lastSnapshot = null;
+            const budget = activeBudget(lastSnapshot, this.now());
             if (observed.snapshot && budget.band !== "unknown") nextDelay = pollMs;
             this.edit(task, row => { row.identity = observed.identity; row.snapshot = observed.snapshot ? lastSnapshot : null; row.budget = budget; });
           }).catch(error => {
@@ -595,13 +668,23 @@ export class Worker {
       reason = "产物缺失或当前无法验收";
     }
     const ref = `refs/quota-awareness/${task.id}/${attempt.id}`;
-    const tree = snapshot(task.worktree, task.base, ref);
+    let tree;
+    try
+    {
+      tree = snapshot(task.worktree, task.base);
+      if (tree.head === task.base) persistCheckpointRef(task.worktree, ref, tree.tree);
+    }
+    catch
+    {
+      throw new CheckpointError("无法写入或核对 Git 检查点，保留工作树与原回合记录。");
+    }
     if (tree.head !== task.base) return this.review(task, "回合改变了 HEAD，保留产物并等待核对。");
     const checkpoint: Checkpoint = { attempt: attempt.id, step: step.id, thread: task.thread, turn: turn.id,
       accepted, at: this.now(), state: tree, ref, artifacts, verification: checked, reason };
     return this.edit(task, current => {
       current.checks.push(checkpoint);
       current.baseline = tree;
+      current.baselineRef = ref;
       current.unverified = undefined;
       current.attempt = null;
       current.retries = 0;
@@ -609,7 +692,8 @@ export class Worker {
       current.reason = reason;
       current.next = this.now();
       if (finishControl(current)) return;
-      if (current.checks.filter(check => check.accepted).length === task.plan.steps.length) {
+      const acceptedSteps = new Set(current.checks.filter(check => check.accepted).map(check => check.step));
+      if (task.plan.steps.every(step => acceptedSteps.has(step.id))) {
         current.phase = "complete";
         current.reason = "所有步骤均已验收";
       } else if (closure === "quota" || quotaError) {

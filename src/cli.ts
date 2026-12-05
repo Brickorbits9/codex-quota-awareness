@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { readFile, realpath } from "node:fs/promises";
-import { isAbsolute, relative, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { parseArgs } from "node:util";
 import { checkVersion, resolveCodexRuntime } from "./codex-version.ts";
@@ -9,10 +9,12 @@ import { installAgent, uninstallAgent } from "./launch-agent.ts";
 import { inspectQuota, probeRestart } from "./probe.ts";
 import { notifyOnMac, renderReport, saveReport } from "./report.ts";
 import { repository, snapshot } from "./repository.ts";
+import { deleteResearchData, exportResearchEvents, researchSources, startResearchRun, stopResearchRun } from "./research-events.ts";
 import { openSettingsPanel } from "./settings-panel.ts";
 import { State, stateDirectory } from "./state.ts";
 import type { Task } from "./state.ts";
 import { parsePlan } from "./task-plan.ts";
+import { loadWorkCheckpoint, verifyWorkCheckpointArtifacts } from "./work-checkpoint.ts";
 import { Worker } from "./worker.ts";
 
 const usage = `用法
@@ -25,6 +27,9 @@ const usage = `用法
   quota-awareness uninstall-agent
   quota-awareness limits|watch|probe [--cwd <目录>]
   quota-awareness settings [--print] [--state-dir <路径>]
+  quota-awareness checkpoint verify <检查点ID> --cwd <工作目录> [--state-dir <路径>]
+  quota-awareness research start --source <来源> --commit <Git SHA> [--state-dir <路径>]
+  quota-awareness research stop|export|delete [--state-dir <路径>]
 
 调度命令可用 --state-dir <路径>。watch 可用 --seconds <1-300>，probe 可用 --model。`;
 
@@ -35,6 +40,8 @@ const { values, positionals } = (() => {
     help: { type: "boolean", short: "h" },
     cwd: { type: "string" },
     model: { type: "string" },
+    source: { type: "string" },
+    commit: { type: "string" },
     seconds: { type: "string" },
     "state-dir": { type: "string" },
     "accept-changes": { type: "boolean" },
@@ -55,6 +62,8 @@ const allowed = {
   "hook-context": ["state-dir"], tick: ["state-dir"], serve: ["state-dir"], "install-agent": ["state-dir", "print", "notify"], "uninstall-agent": [],
   limits: ["cwd"], watch: ["cwd", "seconds"], probe: ["cwd", "model"],
   settings: ["state-dir", "print"],
+  checkpoint: ["cwd", "state-dir"],
+  research: ["state-dir", "source", "commit"],
 } as const;
 
 function printStatus(task: Task) {
@@ -66,6 +75,34 @@ function requireTask(state: State, id: string): Task {
   const task = state.get(id);
   if (!task) throw new Error("找不到任务，请检查任务 ID。");
   return task;
+}
+
+async function resolveExistingParents(path: string): Promise<string>
+{
+  try
+  {
+    return await realpath(path);
+  }
+  catch (error)
+  {
+    const parent = dirname(path);
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT" || parent === path) throw error;
+    return join(await resolveExistingParents(parent), basename(path));
+  }
+}
+
+async function prepareRun(path: string, directory: string)
+{
+  const plan = parsePlan(JSON.parse(await readFile(resolve(path), "utf8")));
+  const repo = repository(await realpath(values.cwd ?? process.cwd()));
+  const statePath = await resolveExistingParents(directory);
+  const fromRepo = relative(repo.path, statePath);
+  if (!isAbsolute(fromRepo) && fromRepo !== ".." && !fromRepo.startsWith("../"))
+  {
+    throw new Error("调度状态目录须位于 Git 项目之外。");
+  }
+  if (!values.enqueue) checkVersion();
+  return { plan, repo, statePath };
 }
 
 function persistReport(state: State, task: Task): void {
@@ -88,10 +125,12 @@ async function control(state: State, id: string, action: "pause" | "resume" | "c
       if (repo.path !== task.worktree || repo.common !== task.common || repo.base !== task.base) {
         throw new Error("工作树身份或 HEAD 已变化，需先恢复到原 Git 基准。");
       }
-      const tree = snapshot(task.worktree, task.base, `refs/quota-awareness/${task.id}/manual-${Date.now()}`);
+      const ref = `refs/quota-awareness/${task.id}/manual-${Date.now()}`;
+      const tree = snapshot(task.worktree, task.base, ref);
       return state.update(id, current => {
         if (current.phase !== "needs_review" || current.attempt || current.control) throw new Error("任务状态已变化。");
         current.baseline = tree;
+        current.baselineRef = ref;
         current.unverified = undefined;
         current.phase = "ready";
         current.next = Date.now();
@@ -108,6 +147,7 @@ async function control(state: State, id: string, action: "pause" | "resume" | "c
         throw new Error("该任务没有处于等待或暂停状态。");
       }
       current.control = null;
+      if (current.quotaWait) current.quotaWait.manual = true;
       current.phase = "ready";
       current.next = Date.now();
       current.reason = current.attempt ? "重新核对原回合" : "用户请求继续";
@@ -129,8 +169,20 @@ async function main() {
   if (!Object.hasOwn(allowed, command)) throw new Error("未知命令。使用 --help 查看用法。");
   const options: readonly string[] = allowed[command as keyof typeof allowed];
   if (Object.keys(values).some(key => !options.includes(key))) throw new Error("命令使用了不适用的选项。");
+  if (command === "checkpoint")
+  {
+    if (target !== "verify" || !extra || positionals.length !== 3 || !values.cwd?.trim())
+    {
+      throw new Error("请指定 checkpoint verify <检查点ID> --cwd <工作目录>。");
+    }
+    const checkpoint = await loadWorkCheckpoint(extra, stateDirectory(values["state-dir"]));
+    const result = await verifyWorkCheckpointArtifacts(checkpoint, values.cwd);
+    console.log(JSON.stringify(result, null, 2));
+    if (result.status !== "verified") process.exitCode = 1;
+    return;
+  }
   const requiresId = ["run", "pause", "resume", "cancel"].includes(command);
-  if (extra || (requiresId && !target) || (!requiresId && command !== "status" && target)) throw new Error("命令参数无效。");
+  if (extra || (requiresId && !target) || (!requiresId && !["status", "research"].includes(command) && target)) throw new Error("命令参数无效。");
 
   if (command === "limits" || command === "watch" || command === "probe") {
     const cwd = await realpath(values.cwd ?? process.cwd());
@@ -147,6 +199,31 @@ async function main() {
   }
 
   const directory = stateDirectory(values["state-dir"]);
+  if (command === "research")
+  {
+    if (target === "start")
+    {
+      const source = researchSources.parse(values.source);
+      if (!values.commit) throw new Error("请通过 --commit 指定执行版本。");
+      console.log(startResearchRun(directory, { source, commit: values.commit }));
+      return;
+    }
+    if (values.source || values.commit) throw new Error("这些选项只用于 research start。");
+    if (target === "stop") stopResearchRun(directory);
+    else if (target === "delete") deleteResearchData(directory);
+    else if (target === "export")
+    {
+      for (const event of exportResearchEvents(directory))
+      {
+        if (!process.stdout.write(JSON.stringify(event) + "\n"))
+        {
+          await new Promise<void>(resolve => process.stdout.once("drain", resolve));
+        }
+      }
+    }
+    else throw new Error("请选择 research start、stop、export 或 delete。");
+    return;
+  }
   if (command === "settings")
   {
     await openSettingsPanel(directory, values.print ?? false);
@@ -165,7 +242,8 @@ async function main() {
     return;
   }
 
-  const state = new State(directory, command === "status");
+  const run = command === "run" ? await prepareRun(target!, directory) : undefined;
+  const state = new State(run?.statePath ?? directory, command === "status");
   const shutdown = new AbortController();
   const handleSignal = () => shutdown.abort();
   process.on("SIGINT", handleSignal);
@@ -184,15 +262,8 @@ async function main() {
       return;
     }
     const worker = new Worker(state, { signal: shutdown.signal });
-    if (command === "run") {
-      const plan = parsePlan(JSON.parse(await readFile(resolve(target), "utf8")));
-      const repo = repository(await realpath(values.cwd ?? process.cwd()));
-      const rel = relative(repo.path, await realpath(directory));
-      if (!isAbsolute(rel) && rel !== ".." && !rel.startsWith("../")) {
-        throw new Error("调度状态目录须位于 Git 项目之外。");
-      }
-      if (!values.enqueue) checkVersion();
-      const task = state.create(repo, plan);
+    if (run) {
+      const task = state.create(run.repo, run.plan);
       persistReport(state, task);
       console.error(`已登记任务 ${task.id}`);
       if (!values.enqueue) {

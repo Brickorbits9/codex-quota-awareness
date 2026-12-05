@@ -264,6 +264,11 @@
 
   footer[data-error] { color: var(--color-text-danger, light-dark(#a12622, #ffa29d)); }
 
+  footer [role="status"] { flex: 1; }
+  .recovery { border-top: 1px solid var(--line); }
+  details { margin-top: 10px; font-size: 13px; color: var(--subtle); }
+  summary { cursor: pointer; }
+
   button
   {
     padding: 4px 8px;
@@ -336,31 +341,55 @@
         </div>
       </div>
     </fieldset>
+    <div class="setting recovery">
+      <label for="autoResume" data-copy="autoResume">自动恢复本地任务</label>
+      <div class="switch">
+        <input id="autoResume" type="checkbox" role="switch" aria-describedby="recovery-description" disabled>
+        <span class="switchTrack" aria-hidden="true"></span>
+      </div>
+    </div>
   </div>
   <p class="description" id="threshold-description" data-copy="rule">任一窗口的可信剩余额度降至设定阈值时，长任务会保存进度并暂停。</p>
+  <p class="description" id="recovery-description" data-copy="recoveryRule">自动恢复适用于调度器中已登记的本地任务。</p>
   <footer>
     <span role="status">正在读取设置…</span>
-    <button type="button" data-copy="retry" hidden>重试</button>
+    <button type="button" id="retry-settings" data-copy="retry" hidden>重试</button>
+    <button type="button" id="reset-settings" data-copy="reset" disabled>恢复默认设置</button>
   </footer>
+  <details>
+    <summary data-copy="diagnostics">故障诊断</summary>
+    <p data-copy="diagnosticHelp">在终端查看本地任务和当前额度。</p>
+    <p><code>quota-awareness status</code></p>
+    <p><code>quota-awareness limits</code></p>
+  </details>
 </main>
 <script type="module">
   const embedded = window.parent !== window;
   const enabled = document.querySelector('#enabled');
+  const autoResume = document.querySelector('#autoResume');
   const fieldset = document.querySelector('fieldset');
   const sliders = [...document.querySelectorAll('input[type="range"]')];
   const status = document.querySelector('[role="status"]');
-  const retry = document.querySelector('footer button');
+  const retry = document.querySelector('#retry-settings');
+  const reset = document.querySelector('#reset-settings');
+  const defaultSettings = __QUOTA_DEFAULT_SETTINGS__;
   const root = document.documentElement;
   const copy = {
     'zh-CN': {
       title: '额度感知', enabled: '启用额度监管', thresholds: '暂停任务阈值', fiveHours: '五小时', sevenDays: '七天',
-      rule: '任一窗口的可信剩余额度降至设定阈值时，长任务会保存进度并暂停。', retry: '重试',
+      autoResume: '自动恢复本地任务', recoveryRule: '自动恢复适用于调度器中已登记的本地任务。',
+      rule: '任一窗口的可信剩余额度降至设定阈值时，长任务会保存进度并暂停。', retry: '重试', reset: '恢复默认设置',
+      active: '额度监管已启用', inactive: '额度监管已关闭', diagnostics: '故障诊断',
+      diagnosticHelp: '在终端查看本地任务和当前额度。',
       loading: '正在读取设置…', saving: '正在保存…', saved: '已保存',
       readError: '无法读取设置。', writeError: '无法确认保存。请重试。',
     },
     en: {
       title: 'Quota Awareness', enabled: 'Enable quota monitoring', thresholds: 'Pause thresholds',
-      fiveHours: 'Five hours', sevenDays: 'Seven days', retry: 'Retry',
+      fiveHours: 'Five hours', sevenDays: 'Seven days', retry: 'Retry', reset: 'Restore defaults',
+      autoResume: 'Automatically resume local tasks', recoveryRule: 'Applies to local tasks queued in the scheduler.',
+      active: 'Monitoring on', inactive: 'Monitoring off', diagnostics: 'Diagnostics',
+      diagnosticHelp: 'Check local tasks and the current quota from a terminal.',
       rule: 'Long tasks save progress and pause when a confirmed reading for either window reaches its threshold.',
       loading: 'Loading settings…', saving: 'Saving…', saved: 'Saved',
       readError: 'Could not load settings.', writeError: 'Could not confirm the save. Try again.',
@@ -430,7 +459,7 @@
 
   function validatedSettings(settings)
   {
-    if (typeof settings?.enabled !== 'boolean' || sliders.some(({ id }) =>
+    if (typeof settings?.enabled !== 'boolean' || typeof settings.autoResume !== 'boolean' || sliders.some(({ id }) =>
     {
       return !Number.isInteger(settings[id]) || settings[id] < 0 || settings[id] > 100;
     })) throw new Error('Invalid settings');
@@ -441,6 +470,9 @@
   {
     enabled.checked = pending.enabled ?? settings.enabled;
     enabled.disabled = false;
+    autoResume.checked = pending.autoResume ?? settings.autoResume;
+    autoResume.disabled = false;
+    reset.disabled = false;
     fieldset.disabled = !enabled.checked;
     for (const slider of sliders)
     {
@@ -592,7 +624,10 @@
         showSettings(settings);
       }
       ready = true;
-      if (initialRead) setStatus('');
+      if (initialRead || statusKey === 'active' || statusKey === 'inactive')
+      {
+        setStatus(enabled.checked ? 'active' : 'inactive');
+      }
     }
     catch
     {
@@ -663,6 +698,19 @@
   {
     fieldset.disabled = !enabled.checked;
     pending.enabled = enabled.checked;
+    void save();
+  });
+  autoResume.addEventListener('change', () =>
+  {
+    pending.autoResume = autoResume.checked;
+    void save();
+  });
+  reset.addEventListener('click', () =>
+  {
+    clearTimeout(keyboardTimer);
+    keyboardChanges = {};
+    pending = { ...defaultSettings };
+    showSettings(defaultSettings);
     void save();
   });
   for (const slider of sliders)

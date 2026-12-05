@@ -37,7 +37,7 @@ export function snapshot(cwd: string, base: string, ref?: string) {
     const tree = git(cwd, ["write-tree"], env).trim();
     const files = git(cwd, ["diff-tree", "--no-commit-id", "-r", "--name-only", "-z", base, tree], env)
       .split("\0").filter(Boolean);
-    if (ref) git(cwd, ["update-ref", ref, tree]);
+    if (ref) persistCheckpointRef(cwd, ref, tree);
     return { tree, head, index, files };
   } finally {
     rmSync(directory, { recursive: true, force: true });
@@ -45,6 +45,30 @@ export function snapshot(cwd: string, base: string, ref?: string) {
 }
 
 export type TreeSnapshot = ReturnType<typeof snapshot>;
+
+export function checkpointRefMatches(cwd: string, ref: string, tree: string): boolean
+{
+  try
+  {
+    return git(cwd, ["show-ref", "--verify", "--hash", "--", ref]).trim() === tree;
+  }
+  catch
+  {
+    return false;
+  }
+}
+
+export function persistCheckpointRef(cwd: string, ref: string, tree: string): void
+{
+  try
+  {
+    git(cwd, ["update-ref", ref, tree, ""]);
+  }
+  catch (error)
+  {
+    if (!checkpointRefMatches(cwd, ref, tree)) throw error;
+  }
+}
 
 export async function artifactDigest(cwd: string, path: string) {
   const file = join(cwd, path);

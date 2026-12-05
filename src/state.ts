@@ -2,14 +2,33 @@ import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
-import { DatabaseSync } from "node:sqlite";
+import type { DatabaseSync } from "node:sqlite";
 import type { Budget, Snapshot } from "./budget.ts";
 import type { QuotaSettings } from "./settings.ts";
 import type { TaskPlan } from "./task-plan.ts";
 import type { TreeSnapshot, Verification } from "./repository.ts";
+import { openReadOnlyStateDatabase, openStateDatabase } from "./state-database.ts";
+import { recordResearchEvent } from "./research-events.ts";
 
 export type Phase = "ready" | "waiting_quota" | "waiting_connection" | "waiting_hours" | "running" | "closing" |
   "validating" | "paused" | "needs_review" | "complete" | "cancelled";
+const waitingTransitions: readonly Phase[] = ["ready", "waiting_quota", "waiting_connection", "waiting_hours",
+  "running", "paused", "needs_review", "cancelled"];
+const finishedAttemptTransitions: readonly Phase[] = ["ready", "waiting_quota", "waiting_hours", "paused", "needs_review",
+  "complete", "cancelled"];
+const phaseTransitions: Record<Phase, readonly Phase[]> = {
+  ready: [...waitingTransitions, "validating", "complete"],
+  waiting_quota: waitingTransitions,
+  waiting_connection: waitingTransitions,
+  waiting_hours: waitingTransitions,
+  running: ["closing", "validating", ...finishedAttemptTransitions],
+  closing: ["validating", ...finishedAttemptTransitions],
+  validating: finishedAttemptTransitions,
+  paused: ["ready", "cancelled"],
+  needs_review: ["ready", "paused", "cancelled"],
+  complete: [],
+  cancelled: [],
+};
 export type Closure = "quota" | "hours" | "control" | "review" | "shutdown";
 export type Attempt = { id: string; step: string; turnId: string | null; verifyStarted: boolean; closure?: Closure;
   quotaPolicy?: "trusted" };
@@ -41,12 +60,13 @@ export type Task = {
   partial: string | null;
   thread: string | null;
   model: string | null;
-  identity: { user: string | null; usage: string | null } | null;
+  identity: { user: string | null; usage: string | null; workspace?: string | null } | null;
   baseline: TreeSnapshot | null;
+  baselineRef?: string;
   unverified?: TreeSnapshot;
   snapshot: Snapshot | null;
   budget: Budget | null;
-  quotaWait?: { reason: NonNullable<Budget["stopReason"]>; retries: number; settings?: QuotaSettings };
+  quotaWait?: { reason: NonNullable<Budget["stopReason"]>; retries: number; settings?: QuotaSettings; manual?: boolean };
   reason: string;
   next: number;
   retries: number;
@@ -78,7 +98,8 @@ export class State {
   constructor(directory: string, readOnly = false) {
     if (!readOnly) mkdirSync(directory, { recursive: true, mode: 0o700 });
     this.directory = realpathSync(directory);
-    this.db = new DatabaseSync(join(this.directory, "state.sqlite"), { readOnly, timeout: readOnly ? 500 : 5000 });
+    const path = join(this.directory, "state.sqlite");
+    this.db = readOnly ? openReadOnlyStateDatabase(path, 500) : openStateDatabase(path, 5000);
     if (!readOnly) this.db.exec(`
       PRAGMA journal_mode=WAL;
       PRAGMA synchronous=FULL;
@@ -132,16 +153,31 @@ export class State {
   }
 
   update(id: string, edit: (current: Task) => void, now = Date.now()): Task {
-    return this.transaction(() => {
+    const { task, phase, checkpointed, resumed } = this.transaction(() => {
       const task = this.get(id);
       if (!task) throw new Error("找不到任务。");
+      const phase = task.phase;
+      const checkCount = task.checks.length;
+      const quotaWait = Boolean(task.quotaWait);
       const previous = [task.phase, task.reason, task.control, task.checks.length].join(":");
       edit(task);
+      if (phase !== task.phase && !phaseTransitions[phase]?.includes(task.phase))
+      {
+        throw new Error(`无效的任务状态转换 ${phase} → ${task.phase}。`);
+      }
       task.updated = now;
       this.db.prepare("UPDATE tasks SET phase = ?, payload = ? WHERE id = ?").run(task.phase, JSON.stringify(task), id);
       if (previous !== [task.phase, task.reason, task.control, task.checks.length].join(":")) this.record(id, now, task.reason);
-      return task;
+      return { task, phase, checkpointed: task.checks.length > checkCount, resumed: quotaWait && phase !== "running" && task.phase === "running" };
     });
+    if (checkpointed) recordResearchEvent(this.directory, { type: "task_transition", to: "checkpoint" });
+    if (phase !== task.phase)
+    {
+      const to = task.phase === "waiting_quota" ? "quota_wait" : task.phase === "complete" ? "completed"
+        : task.phase === "needs_review" ? "needs_attention" : resumed ? "resumed" : undefined;
+      if (to) recordResearchEvent(this.directory, { type: "task_transition", to });
+    }
+    return task;
   }
 
   private record(id: string, at: number, message: string) {
@@ -151,7 +187,7 @@ export class State {
   async exclusive<T>(action: () => Promise<T>): Promise<T | undefined> {
     // A separate SQLite writer lock survives a long turn without blocking CLI controls.
     // The OS releases it if the process exits. Execution intent lives in the main DB.
-    const lock = new DatabaseSync(join(this.directory, "worker.sqlite"), { timeout: 0 });
+    const lock = openStateDatabase(join(this.directory, "worker.sqlite"), 0);
     try {
       try { lock.exec("BEGIN IMMEDIATE"); } catch (error) {
         if (/database is locked/i.test(String(error))) return undefined;
